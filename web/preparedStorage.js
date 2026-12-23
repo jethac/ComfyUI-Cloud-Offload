@@ -17,9 +17,19 @@ export const RUNPOD_NETWORK_VOLUME_MAX_GB = 4000
 // RunPod's REST v2 network-volume schema rejects anything smaller.
 export const RUNPOD_NETWORK_VOLUME_MIN_GB = 10
 
-export function estimateRunPodStorageMonthly(sizeGb) {
+export const RUNPOD_STORAGE_MONTHLY_RATE_USD = Object.freeze({
+  STANDARD: 0.09,
+  HIGH_PERFORMANCE: 0.14,
+})
+
+export function estimateRunPodStorageMonthly(sizeGb, tier = "STANDARD") {
+  const normalizedTier = String(tier ?? "STANDARD").trim().toUpperCase() || "STANDARD"
+  const rate = RUNPOD_STORAGE_MONTHLY_RATE_USD[normalizedTier]
+  if (rate === undefined) {
+    throw new RangeError(`Unsupported RunPod storage tier: ${tier}`)
+  }
   const size = Number(sizeGb) || 0
-  return Number((Math.min(size, 1000) * 0.07 + Math.max(0, size - 1000) * 0.05).toFixed(2))
+  return Number((size * rate).toFixed(2))
 }
 
 export function normalizePreparedStorage(value = {}) {

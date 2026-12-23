@@ -58,16 +58,19 @@ test("first-run disclosure explains cost, locality, fallback, privacy, and delet
     cold_fallback: "ask",
     cache_private_assets: true,
   })
-  assert.equal(disclosure.published_estimated_monthly_usd, 7)
+  assert.equal(disclosure.published_estimated_monthly_usd, 9)
   assert.match(disclosure.placement, /US-KS-2/)
   assert.match(disclosure.fallback, /decision/)
   assert.match(disclosure.private_assets, /Gated\/private/)
   assert.match(disclosure.deletion, /separate confirmed action/)
 })
 
-test("RunPod published estimate changes tiers after 1TB", () => {
-  assert.equal(estimateRunPodStorageMonthly(1000), 70)
-  assert.equal(estimateRunPodStorageMonthly(1001), 70.05)
+test("RunPod published estimate uses flat v2 rates by tier", () => {
+  assert.equal(estimateRunPodStorageMonthly(1000), 90)
+  assert.equal(estimateRunPodStorageMonthly(1001), 90.09)
+  assert.equal(estimateRunPodStorageMonthly(1000, "high_performance"), 140)
+  assert.equal(estimateRunPodStorageMonthly(100, "HIGH_PERFORMANCE"), 14)
+  assert.throws(() => estimateRunPodStorageMonthly(100, "UNKNOWN"), /Unsupported RunPod storage tier/)
 })
 
 test("reviewed policy is a stable normalized snapshot", () => {

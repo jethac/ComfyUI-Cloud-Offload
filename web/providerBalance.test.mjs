@@ -4,7 +4,7 @@ import test from "node:test"
 import { formatBalance, spendableBalance } from "./providerBalance.js"
 
 // The shapes two real providers actually return.
-const RUNPOD = { available: true, currency: "USD", balance: 286.4893925607, current_spend_per_hour: 27.205 }
+const RUNPOD = { available: true, currency: "USD", balance: 286.4893925607, billing_mode: "PREPAID" }
 const VAST = { available: true, currency: "USD", balance: 0.0, credit: 58.71566665669866 }
 
 test("runpod reports money in balance, with no credit field at all", () => {
