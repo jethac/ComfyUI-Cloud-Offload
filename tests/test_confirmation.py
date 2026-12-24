@@ -89,3 +89,91 @@ def test_comfyui_processing_interrupted_aborts_wait_within_100ms(monkeypatch):
 
     assert elapsed < 0.25
     assert broker.resolve(confirmation_id, {"action": "cancel"}) is False
+
+
+def test_pending_requests_supports_reload_rehydration():
+    broker = ConfirmationBroker()
+    r1 = report()
+    r2 = report()
+    id1 = broker.open(r1, "part-1")
+    id2 = broker.open(r2, "part-2")
+
+    pending = broker.pending_requests()
+    assert [item["confirmation_id"] for item in pending] == [id1, id2]
+    assert pending[0]["partition_id"] == "part-1"
+    assert pending[0]["report"] == r1
+
+    assert broker.resolve(id1, {"action": "start_now", "candidate_id": "gpu-1"}) is True
+    assert [item["confirmation_id"] for item in broker.pending_requests()] == [id2]
+    broker.discard(id2)
+    assert broker.pending_requests() == []
+
+
+def test_confirmation_validates_curve_plan_slots_digest_ttl_and_max_cost():
+    curve_report = {
+        "candidates": [{"candidate_id": "gpu-1"}, {"candidate_id": "gpu-2"}],
+        "scaling_curve": [
+            {
+                "plan_id": "plan-k2",
+                "candidate_id": "gpu-2",
+                "total_slots": 2,
+                "allocation_plan_digest": "sha256:" + "a" * 64,
+            }
+        ],
+    }
+    broker = ConfirmationBroker()
+    cid = broker.open(curve_report, "part-curve")
+
+    with pytest.raises(ConfirmationError, match="scaling curve"):
+        broker.resolve(
+            cid,
+            {"action": "start_now", "candidate_id": "gpu-2", "plan_id": "plan-nope"},
+        )
+    with pytest.raises(ConfirmationError, match="selected_slots"):
+        broker.resolve(
+            cid,
+            {"action": "start_now", "candidate_id": "gpu-2", "plan_id": "plan-k2", "selected_slots": 4},
+        )
+    with pytest.raises(ConfirmationError, match="digest"):
+        broker.resolve(
+            cid,
+            {
+                "action": "start_now",
+                "candidate_id": "gpu-2",
+                "plan_id": "plan-k2",
+                "allocation_plan_digest": "sha256:wrong",
+            },
+        )
+    with pytest.raises(ConfirmationError, match="idle_ttl_seconds"):
+        broker.resolve(
+            cid,
+            {"action": "start_now", "candidate_id": "gpu-2", "idle_ttl_seconds": 123},
+        )
+    with pytest.raises(ConfirmationError, match="max_cost_usd"):
+        broker.resolve(
+            cid,
+            {"action": "start_now", "candidate_id": "gpu-2", "max_cost_usd": 0},
+        )
+
+    assert broker.resolve(
+        cid,
+        {
+            "action": "start_now",
+            "candidate_id": "gpu-2",
+            "plan_id": "plan-k2",
+            "selected_slots": 2,
+            "allocation_plan_digest": "sha256:" + "a" * 64,
+            "idle_ttl_seconds": 300,
+            "max_cost_usd": 2.5,
+        },
+    ) is True
+    assert broker.wait(cid) == {
+        "action": "start_now",
+        "candidate_id": "gpu-2",
+        "dont_show_again": False,
+        "plan_id": "plan-k2",
+        "selected_slots": 2,
+        "allocation_plan_digest": "sha256:" + "a" * 64,
+        "idle_ttl_seconds": 300,
+        "max_cost_usd": 2.5,
+    }

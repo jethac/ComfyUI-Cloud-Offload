@@ -109,6 +109,12 @@ function readNodePacks(payload) {
   }
 }
 
+function readExecutionContract(payload) {
+  const contract = payload.execution_contract
+  if (!contract || typeof contract !== "object" || Array.isArray(contract)) return null
+  return contract
+}
+
 // Fail closed if /cloud_offload/assets is unreachable or returns non-2xx, and
 // scope model_sources strictly to each partition's members.
 export async function fetchPartitionRequirementsWith(
@@ -121,6 +127,7 @@ export async function fetchPartitionRequirementsWith(
 ) {
   const assetManifest = {}
   const nodePacks = {}
+  const executionContracts = {}
   if (cache) {
     for (const [key, entry] of cache) {
       if (now - entry.at >= REQUIREMENTS_CACHE_MS) cache.delete(key)
@@ -170,11 +177,13 @@ export async function fetchPartitionRequirementsWith(
           unknown: payload.unknown,
         },
         packs: readNodePacks(payload),
+        executionContract: readExecutionContract(payload),
       }
       cache?.set(key, entry)
     }
     assetManifest[partition.partition_id] = entry.manifest
     if (entry.packs) nodePacks[partition.partition_id] = entry.packs
+    if (entry.executionContract) executionContracts[partition.partition_id] = entry.executionContract
   }
-  return { assetManifest, nodePacks }
+  return { assetManifest, nodePacks, executionContracts }
 }

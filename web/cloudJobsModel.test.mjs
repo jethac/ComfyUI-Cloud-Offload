@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
+  buildOffloadDrawerModel,
   cloudJobsIntervals,
   formatBytes,
   formatDuration,
@@ -9,7 +10,10 @@ import {
   jobView,
   mergeJobPage,
   normalizeFleetNodes,
+  normalizePartitionGroups,
+  normalizeReservations,
   pollDelay,
+  reservationView,
   sortJobs,
 } from "./cloudJobsModel.js"
 
@@ -160,4 +164,74 @@ test("normalizes enrolled fleet nodes and degrades gracefully for older coordina
     available: false,
     nodes: [],
   })
+})
+
+test("builds 3-section drawer model with fleet tags, active reservations, and partition groups", () => {
+  const drawer = buildOffloadDrawerModel({
+    fleetPayload: {
+      nodes: [
+        {
+          node_id: "thinkstationpgx-00b4",
+          gpu_type: "NVIDIA GB10",
+          arch: "sm_121",
+          allocatable_vram_gb: 104,
+          tags: ["on-prem", "arm64"],
+          status: "ready",
+        },
+      ],
+    },
+    reservationsPayload: {
+      reservations: [
+        {
+          reservation_id: "res-42",
+          provider: "runpod",
+          gpu_type: "RTX 4090",
+          region: "US-KS-2",
+          ready_slots: 3,
+          total_slots: 4,
+          idle_ttl_seconds: 300,
+          accrued_spend_usd: 0.48,
+          status: "active",
+        },
+      ],
+    },
+    jobPage: {
+      schema: "cloud-offload.job-visibility.v1",
+      jobs: [job({ job_id: "job-1" })],
+      partition_groups: [
+        {
+          group_id: "grp-9",
+          partition_id: "part-1",
+          provider: "runpod",
+          status: "running",
+          chunks: [
+            { chunk_index: 0, status: "completed", slot_id: "slot-0" },
+            { chunk_index: 1, status: "running", slot_id: "slot-1" },
+          ],
+        },
+      ],
+    },
+  })
+
+  assert.equal(drawer.sections.length, 3)
+  assert.equal(drawer.sections[0].id, "fleet")
+  assert.deepEqual(drawer.sections[0].nodes[0].tags, ["on-prem", "arm64"])
+  assert.match(drawer.sections[0].nodes[0].subtitle, /on-prem, arm64/)
+
+  assert.equal(drawer.sections[1].id, "reservations")
+  const res = drawer.sections[1].reservations[0]
+  assert.equal(res.slotsLabel, "3/4 slots ready")
+  assert.equal(res.idleTtlLabel, "TTL 5 min 00 sec")
+  assert.equal(res.spendLabel, "$0.48 accrued")
+  assert.equal(res.canStop, true)
+
+  assert.equal(drawer.sections[2].id, "jobs_and_groups")
+  assert.equal(drawer.sections[2].groups.length, 1)
+  assert.equal(drawer.sections[2].groups[0].summary, "1/2 chunks · running")
+  assert.equal(drawer.sections[2].groups[0].canCancel, true)
+  assert.equal(drawer.sections[2].jobs.length, 1)
+
+  assert.equal(reservationView({ status: "terminated", reservation_id: "r1" }).canStop, false)
+  assert.deepEqual(normalizeReservations({ reservations: [] }), { available: true, reservations: [] })
+  assert.deepEqual(normalizePartitionGroups({}), [])
 })

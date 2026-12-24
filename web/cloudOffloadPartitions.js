@@ -4,7 +4,10 @@ import { compilePartitions, expandPartitionMembers } from "./partitionCompiler.j
 import { fetchOnPremPatternsWith, fetchPartitionRequirementsWith } from "./onPremPolicy.js"
 import { formatBalance } from "./providerBalance.js"
 import { partitionProgressStatus } from "./progressFeedback.js"
-import { handleRentalConfirmation } from "./rentalConfirmation.js"
+import {
+  handleRentalConfirmation,
+  rehydratePendingConfirmations,
+} from "./rentalConfirmation.js"
 import {
   SETTING_GPU_TYPE,
   SETTING_KEEP_WARM,
@@ -60,6 +63,9 @@ function partitionSettings() {
     partition_id: uuid(),
     provider: settingValue(SETTING_PROVIDER, "auto"),
     routing_mode: "auto",
+    sharding_mode: "auto_safe",
+    max_slots: 1,
+    idle_ttl_seconds: 0,
     profile: PROFILE,
     gpu_type: settingValue(SETTING_GPU_TYPE, "any"),
     min_gpu_ram_gb: Number(settingValue(SETTING_MIN_VRAM, 16)),
@@ -72,7 +78,10 @@ function providerLabel(provider, routingMode = "auto") {
   const normalized = String(provider || "auto").trim().toLowerCase()
   if (normalized === "fleet") return "On-Prem Fleet"
   if (normalized === "auto") {
-    return routingMode === "on_prem_only" ? "Auto (On-Prem Only)" : "Auto"
+    if (routingMode === "on_prem_only") return "Auto (On-Prem Only)"
+    if (routingMode === "cloud_cheapest") return "Auto (Cheapest)"
+    if (routingMode === "cloud_fastest") return "Auto (Fastest)"
+    return "Auto"
   }
   return provider
 }
@@ -155,6 +164,29 @@ function configureGroup(group = selectedCloudGroups()[0]) {
       <select name="routing_mode">
         <option value="auto">Auto (policy decides)</option>
         <option value="on_prem_only">On-Prem Only (never send to cloud)</option>
+        <option value="cloud_cheapest">Cloud Cheapest (minimize total cost)</option>
+        <option value="cloud_fastest">Cloud Fastest (minimize wall-clock time)</option>
+      </select>
+    </label>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0">
+      <label style="display:grid;gap:6px">Sharding mode
+        <select name="sharding_mode">
+          <option value="auto_safe">Auto Safe (verified batch-independent)</option>
+          <option value="execution_list_only">Execution List Only</option>
+          <option value="force_batch_dim">Force Batch Dim</option>
+          <option value="off">Off (single slot)</option>
+        </select>
+      </label>
+      <label style="display:grid;gap:6px">Max parallel slots (1–16)
+        <input name="max_slots" type="number" min="1" max="16" step="1" />
+      </label>
+    </div>
+    <label style="display:grid;gap:6px;margin:10px 0">Warm pool idle TTL
+      <select name="idle_ttl_seconds">
+        <option value="0">0s (terminate right after job)</option>
+        <option value="300">5 min (300s warm pool)</option>
+        <option value="900">15 min (900s warm pool)</option>
+        <option value="1800">30 min (1800s warm pool)</option>
       </select>
     </label>
     <label style="display:grid;gap:6px;margin:10px 0">GPU type <span style="opacity:.65">“any” chooses the cheapest compatible GPU</span>
@@ -175,6 +207,13 @@ function configureGroup(group = selectedCloudGroups()[0]) {
   populateProviders(controls.provider, form.querySelector('[name="provider_hint"]'), settings.provider)
   controls.provider.value = settings.provider || "auto"
   controls.routing_mode.value = settings.routing_mode || "auto"
+  controls.sharding_mode.value = settings.sharding_mode || "auto_safe"
+  controls.max_slots.value = Math.max(1, Math.min(16, Number(settings.max_slots || 1)))
+  controls.idle_ttl_seconds.value = String(
+    [0, 300, 900, 1800].includes(Number(settings.idle_ttl_seconds))
+      ? Number(settings.idle_ttl_seconds)
+      : 0
+  )
   controls.gpu_type.value = settings.gpu_type || "any"
   controls.min_gpu_ram_gb.value = Number(settings.min_gpu_ram_gb || 16)
   controls.timeout_minutes.value = Math.max(1, Math.round(Number(settings.timeout_seconds || 3600) / 60))
@@ -188,6 +227,10 @@ function configureGroup(group = selectedCloudGroups()[0]) {
     event.preventDefault()
     settings.provider = controls.provider.value
     settings.routing_mode = controls.routing_mode.value || "auto"
+    settings.sharding_mode = controls.sharding_mode.value || "auto_safe"
+    settings.max_slots = Math.max(1, Math.min(16, Math.trunc(Number(controls.max_slots.value || 1)) || 1))
+    const ttl = Math.trunc(Number(controls.idle_ttl_seconds.value || 0))
+    settings.idle_ttl_seconds = [0, 300, 900, 1800].includes(ttl) ? ttl : 0
     settings.gpu_type = controls.gpu_type.value.trim() || "any"
     settings.min_gpu_ram_gb = Math.max(1, Math.min(256, Number(controls.min_gpu_ram_gb.value || 16)))
     settings.timeout_seconds = Math.max(60, Math.min(86400, Number(controls.timeout_minutes.value || 60) * 60))
@@ -490,6 +533,7 @@ app.registerExtension({
   async setup() {
     api.addEventListener("comfy.partition.progress", handlePartitionEvent)
     api.addEventListener("cloud_offload.confirmation", handleRentalConfirmation)
+    void rehydratePendingConfirmations()
     const original = app.graphToPrompt.bind(app)
     app.graphToPrompt = async function (...args) {
       const result = await original(...args)
@@ -507,6 +551,7 @@ app.registerExtension({
         onPremNodes: collectOnPremNodes(graph),
         assetManifest: requirements.assetManifest,
         nodePacks: requirements.nodePacks,
+        executionContracts: requirements.executionContracts,
       })
       result.output = compiled.prompt
       result.workflow.extra ||= {}

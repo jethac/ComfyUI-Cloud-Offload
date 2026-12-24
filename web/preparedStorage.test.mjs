@@ -7,6 +7,7 @@ import {
   estimateRunPodStorageMonthly,
   normalizePreparedStorage,
   mountPreparedStorage,
+  recommendRightSizedVolumeGb,
   validatePreparedStorage,
   volumeDeleteQuery,
 } from "./preparedStorage.js"
@@ -63,6 +64,16 @@ test("first-run disclosure explains cost, locality, fallback, privacy, and delet
   assert.match(disclosure.fallback, /decision/)
   assert.match(disclosure.private_assets, /Gated\/private/)
   assert.match(disclosure.deletion, /separate confirmed action/)
+  assert.equal(disclosure.standard_monthly_usd, 9)
+  assert.equal(disclosure.high_performance_monthly_usd, 14)
+  assert.match(disclosure.pricing_summary, /\$0\.09\/GB\/mo STANDARD.*\$0\.14\/GB\/mo HIGH_PERFORMANCE/)
+  assert.match(disclosure.roi_gate, /30-day break-even ROI/)
+})
+
+test("recommends right-sized volume clamped to 20..maxGb", () => {
+  assert.equal(recommendRightSizedVolumeGb(10), 20)
+  assert.equal(recommendRightSizedVolumeGb(50), 65)
+  assert.equal(recommendRightSizedVolumeGb(5000), 4000)
 })
 
 test("RunPod published estimate uses flat v2 rates by tier", () => {

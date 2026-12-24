@@ -672,9 +672,48 @@ test("collectModelSources scopes strictly to partition members", () => {
   }
 
   const sources = collectModelSources(workflow, { members: ["2", "70:13"] })
-  assert.deepEqual(
-    sources.map((item) => item.name),
-    ["box_lora.safetensors", "inner.safetensors"],
-  )
+  assert.deepEqual(sources.map((item) => item.name), ["box_lora.safetensors", "inner.safetensors"])
   assert.deepEqual(collectModelSources(workflow, { members: [] }), [])
+})
+
+test("compiles per-box routing_mode, sharding_mode, max_slots, idle_ttl_seconds and execution_contract", () => {
+  const { prompt, partition } = fixture()
+  const contract = {
+    execution_list_eligible: true,
+    tensor_batch_auto_safe: true,
+    detected_batch_size: 4,
+    recommended_sharding_mode: "auto_safe",
+  }
+  const compiled = compilePartition(
+    prompt,
+    {
+      ...partition,
+      routing_mode: "cloud_fastest",
+      sharding_mode: "force_batch_dim",
+      max_slots: 8,
+      idle_ttl_seconds: 900,
+    },
+    { executionContracts: { [partition.partition_id]: contract } },
+  )
+
+  const gw = compiled.prompt[compiled.gatewayId]
+  assert.equal(gw.inputs.routing_mode, "cloud_fastest")
+  assert.equal(gw.inputs.sharding_mode, "force_batch_dim")
+  assert.equal(gw.inputs.max_slots, 8)
+  assert.equal(gw.inputs.idle_ttl_seconds, 900)
+  assert.deepEqual(compiled.remoteSpec.execution_contract, contract)
+
+  // Invalid or out-of-range values clamp/fallback safely
+  const clamped = compilePartition(prompt, {
+    ...partition,
+    routing_mode: "bogus",
+    sharding_mode: "bogus",
+    max_slots: 99,
+    idle_ttl_seconds: 42,
+  })
+  const clampedGw = clamped.prompt[clamped.gatewayId]
+  assert.equal(clampedGw.inputs.routing_mode, "auto")
+  assert.equal(clampedGw.inputs.sharding_mode, "auto_safe")
+  assert.equal(clampedGw.inputs.max_slots, 16)
+  assert.equal(clampedGw.inputs.idle_ttl_seconds, 0)
 })

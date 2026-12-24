@@ -16,11 +16,24 @@ export const DEFAULT_PREPARED_STORAGE = Object.freeze({
 export const RUNPOD_NETWORK_VOLUME_MAX_GB = 4000
 // RunPod's REST v2 network-volume schema rejects anything smaller.
 export const RUNPOD_NETWORK_VOLUME_MIN_GB = 10
+export const RUNPOD_RECOMMENDED_MIN_VOLUME_GB = 20
 
 export const RUNPOD_STORAGE_MONTHLY_RATE_USD = Object.freeze({
   STANDARD: 0.09,
   HIGH_PERFORMANCE: 0.14,
 })
+
+export function recommendRightSizedVolumeGb(
+  workingSetGb,
+  maxGb = RUNPOD_NETWORK_VOLUME_MAX_GB,
+) {
+  const working = Math.max(0, Number(workingSetGb) || 0)
+  const ceiling = Math.max(RUNPOD_RECOMMENDED_MIN_VOLUME_GB, Math.min(RUNPOD_NETWORK_VOLUME_MAX_GB, Number(maxGb) || RUNPOD_NETWORK_VOLUME_MAX_GB))
+  return Math.max(
+    RUNPOD_RECOMMENDED_MIN_VOLUME_GB,
+    Math.min(ceiling, Math.ceil(1.3 * working)),
+  )
+}
 
 export function estimateRunPodStorageMonthly(sizeGb, tier = "STANDARD") {
   const normalizedTier = String(tier ?? "STANDARD").trim().toUpperCase() || "STANDARD"
@@ -76,6 +89,9 @@ export function validatePreparedStorage(policy) {
 
 export function disclosureFor(policy) {
   const value = normalizePreparedStorage(policy)
+  const tier = String(value.storage_tier || "STANDARD").trim().toUpperCase() || "STANDARD"
+  const standardMonthly = estimateRunPodStorageMonthly(value.managed_size_gb, "STANDARD")
+  const highPerfMonthly = estimateRunPodStorageMonthly(value.managed_size_gb, "HIGH_PERFORMANCE")
   return {
     provider: "RunPod Secure Cloud network volume",
     region:
@@ -83,7 +99,13 @@ export function disclosureFor(policy) {
         ? "a datacenter you select before creating storage"
         : value.region,
     size_gb: value.managed_size_gb,
-    published_estimated_monthly_usd: estimateRunPodStorageMonthly(value.managed_size_gb),
+    storage_tier: tier,
+    standard_monthly_usd: standardMonthly,
+    high_performance_monthly_usd: highPerfMonthly,
+    published_estimated_monthly_usd: estimateRunPodStorageMonthly(value.managed_size_gb, tier),
+    pricing_summary: `$0.09/GB/mo STANDARD ($${standardMonthly.toFixed(2)}/mo) vs $0.14/GB/mo HIGH_PERFORMANCE ($${highPerfMonthly.toFixed(2)}/mo)`,
+    roi_gate:
+      "Right-sized to 1.30× working set (min 20 GB); creation and replication require positive 30-day break-even ROI (compute + time savings minus Secure Cloud markup > volume + copy cost).",
     placement: `Cached runs are constrained to ${
       value.region === "auto" ? "the volume's datacenter" : value.region
     }.`,
@@ -365,7 +387,8 @@ export function mountPreparedStorage(
     if (current.confirmed) return persist({ ...policy, confirmed: true })
     const copy = disclosureFor(policy)
     find("[data-cache-disclosure-list]").innerHTML = [
-      `${copy.provider}; ${copy.size_gb} GB in ${copy.region} (published estimate: $${copy.published_estimated_monthly_usd.toFixed(2)}/month).`,
+      `${copy.provider}; ${copy.size_gb} GB in ${copy.region} (published estimate: $${copy.published_estimated_monthly_usd.toFixed(2)}/month; ${copy.pricing_summary}).`,
+      copy.roi_gate,
       copy.placement,
       copy.fallback,
       copy.private_assets,

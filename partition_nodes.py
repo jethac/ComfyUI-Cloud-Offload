@@ -74,6 +74,14 @@ def _single_control(values: list[Any], name: str) -> Any:
     return values[0]
 
 
+def _optional_single_control(values: Any, name: str, default: Any) -> Any:
+    if values is None:
+        return default
+    if isinstance(values, list):
+        return _single_control(values, name)
+    return values
+
+
 def _glob_match(pattern: str, value: str) -> bool:
     """Case-insensitive fnmatch-style glob matching JS globMatch (* and ? only)."""
     escaped = re.escape(str(pattern)).replace(r"\*", ".*").replace(r"\?", ".")
@@ -225,6 +233,25 @@ class CloudPartitionGateway(io.ComfyNode):
                 io.String.Input("partition_json", multiline=True),
                 io.Combo.Input("provider", options=["auto", "fleet", "runpod", "vast.ai"], default="auto"),
                 io.Int.Input("timeout_seconds", default=3600, min=1, max=86400),
+                io.Combo.Input(
+                    "routing_mode",
+                    options=["auto", "on_prem_only", "cloud_cheapest", "cloud_fastest"],
+                    default="auto",
+                    optional=True,
+                ),
+                io.Combo.Input(
+                    "sharding_mode",
+                    options=["auto_safe", "execution_list_only", "force_batch_dim", "off"],
+                    default="auto_safe",
+                    optional=True,
+                ),
+                io.Int.Input("max_slots", default=1, min=1, max=16, optional=True),
+                io.Combo.Input(
+                    "idle_ttl_seconds",
+                    options=[0, 300, 900, 1800],
+                    default=0,
+                    optional=True,
+                ),
             ],
             outputs=[PartitionResult.Output(display_name="partition result")],
             accept_all_inputs=True,
@@ -240,17 +267,30 @@ class CloudPartitionGateway(io.ComfyNode):
         partition_json: str,
         provider: str = "auto",
         timeout_seconds: int = 3600,
+        routing_mode: Any = "auto",
+        sharding_mode: Any = "auto_safe",
+        max_slots: Any = 1,
+        idle_ttl_seconds: Any = 0,
         **boundary_values: Any,
     ) -> io.NodeOutput:
         partition_json = _single_control(partition_json, "partition_json")
         provider = _single_control(provider, "provider")
         timeout_seconds = _single_control(timeout_seconds, "timeout_seconds")
+        routing_mode = str(_optional_single_control(routing_mode, "routing_mode", "auto") or "auto")
+        sharding_mode = str(_optional_single_control(sharding_mode, "sharding_mode", "auto_safe") or "auto_safe")
+        max_slots = max(1, min(16, int(_optional_single_control(max_slots, "max_slots", 1))))
+        idle_ttl_seconds = int(_optional_single_control(idle_ttl_seconds, "idle_ttl_seconds", 0))
         try:
             partition = json.loads(partition_json)
         except json.JSONDecodeError as exc:
             raise CloudOffloadError(f"Compiled partition JSON is invalid: {exc}") from exc
         if partition.get("schema") != "comfy.partition.job.v1":
             raise CloudOffloadError("Unsupported compiled partition schema")
+
+        if str(partition.get("routing_mode") or "").strip().lower() == "on_prem_only":
+            routing_mode = "on_prem_only"
+        elif routing_mode == "on_prem_only":
+            partition = {**partition, "routing_mode": "on_prem_only"}
 
         try:
             config_payload = await asyncio.to_thread(client.get_config)
@@ -334,6 +374,10 @@ class CloudPartitionGateway(io.ComfyNode):
                 inputs,
                 provider=effective_provider,
                 timeout_seconds=int(timeout_seconds),
+                routing_mode=routing_mode,
+                sharding_mode=sharding_mode,
+                max_slots=max_slots,
+                idle_ttl_seconds=idle_ttl_seconds,
                 progress_callback=report,
                 cancellation_event=cancellation_event,
                 confirmation_callback=confirm_rental,

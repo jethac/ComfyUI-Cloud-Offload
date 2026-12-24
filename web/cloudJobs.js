@@ -8,24 +8,33 @@ import {
   jobView,
   mergeJobPage,
   normalizeFleetNodes,
+  normalizePartitionGroups,
+  normalizeReservations,
   pollDelay,
+  reservationView,
 } from "./cloudJobsModel.js"
 
 const JOBS_ROUTE = "/cloud_offload/jobs"
 const FLEET_NODES_ROUTE = "/cloud_offload/fleet/nodes"
+const RESERVATIONS_ROUTE = "/cloud_offload/reservations"
 const PANEL_ID = "cloud-offload-jobs-panel"
 const BUTTON_ID = "cloud-offload-jobs-button"
 const OPEN_KEY = "cloud-offload.jobs.open"
 
 const state = {
   jobs: [],
+  groups: [],
   fleet: { available: false, nodes: [] },
+  reservations: { available: false, reservations: [] },
   loaded: false,
   error: null,
   timer: null,
   inFlight: false,
   cancelling: new Set(),
+  cancellingGroups: new Set(),
+  stoppingReservations: new Set(),
   cardOpen: new Map(),
+  groupOpen: new Map(),
 }
 
 function node(tag, className = "", text = null) {
@@ -111,6 +120,109 @@ async function cancelJob(jobId) {
     state.cancelling.delete(jobId)
     renderJobs(true)
   }
+}
+
+async function cancelPartitionGroup(groupId) {
+  if (!groupId || state.cancellingGroups.has(groupId)) return
+  state.cancellingGroups.add(groupId)
+  renderJobs(true)
+  try {
+    const response = await api.fetchApi(
+      `/cloud_offload/partition-groups/${encodeURIComponent(groupId)}/cancel`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+    )
+    if (!response.ok) throw new Error("Cloud Offload could not cancel this partition group")
+    await refreshJobs({ immediate: true })
+  } catch (error) {
+    state.error = String(error?.message || "Cloud Offload could not cancel this partition group")
+  } finally {
+    state.cancellingGroups.delete(groupId)
+    renderJobs(true)
+  }
+}
+
+async function stopReservation(reservationId) {
+  if (!reservationId || state.stoppingReservations.has(reservationId)) return
+  state.stoppingReservations.add(reservationId)
+  renderJobs(true)
+  try {
+    const response = await api.fetchApi(
+      `/cloud_offload/reservations/${encodeURIComponent(reservationId)}/stop`,
+      { method: "POST" },
+    )
+    if (!response.ok) throw new Error("Cloud Offload could not stop this reservation pool")
+    await refreshJobs({ immediate: true })
+  } catch (error) {
+    state.error = String(error?.message || "Cloud Offload could not stop this reservation pool")
+  } finally {
+    state.stoppingReservations.delete(reservationId)
+    renderJobs(true)
+  }
+}
+
+function groupCard(view) {
+  const card = node("section", `coj-card coj-${view.status || "unknown"}`)
+  const isOpen = state.groupOpen.has(view.groupId) ? state.groupOpen.get(view.groupId) : !view.terminal
+  card.dataset.open = String(isOpen)
+  const summary = node("div", "coj-summary")
+  const summaryText = node("span", "coj-summary-text")
+  summaryText.append(
+    node("strong", "coj-title", `Group ${view.groupId} · ${view.provider}`),
+    node("span", "coj-stage", view.summary),
+  )
+  const summaryMeta = node("span", "coj-summary-meta")
+  summaryMeta.append(node("span", "coj-progress-text", `${view.progress.toFixed(0)}%`))
+  const toggle = node("button", "coj-toggle", isOpen ? "Hide chunks" : "Show chunks")
+  toggle.type = "button"
+  toggle.setAttribute("aria-expanded", String(isOpen))
+  summary.append(summaryText, summaryMeta, toggle)
+  card.append(summary)
+
+  const body = node("div", "coj-body")
+  body.hidden = !isOpen
+  toggle.addEventListener("click", () => {
+    const open = body.hidden
+    body.hidden = !open
+    card.dataset.open = String(open)
+    state.groupOpen.set(view.groupId, open)
+    toggle.textContent = open ? "Hide chunks" : "Show chunks"
+    toggle.setAttribute("aria-expanded", String(open))
+  })
+  const progress = node("div", "coj-progress")
+  const bar = node("span", "coj-progress-bar")
+  bar.style.width = `${view.progress}%`
+  progress.append(bar)
+  body.append(progress)
+
+  if (view.chunks.length) {
+    const chunkList = node("ul", "coj-chunk-list")
+    for (const chunk of view.chunks) {
+      const row = node("li", "coj-chunk-row")
+      const label = `Chunk #${chunk.chunkIndex}${chunk.slotId ? ` · ${chunk.slotId}` : ""}`
+      row.append(node("span", "", label), node("span", "coj-chunk-status", chunk.status))
+      chunkList.append(row)
+    }
+    body.append(chunkList)
+  }
+
+  if (view.canCancel) {
+    const cancel = node(
+      "button",
+      "coj-cancel",
+      state.cancellingGroups.has(view.groupId) ? "Cancelling…" : "Cancel group",
+    )
+    cancel.type = "button"
+    cancel.disabled = state.cancellingGroups.has(view.groupId)
+    cancel.addEventListener("click", (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      void cancelPartitionGroup(view.groupId)
+    })
+    body.append(cancel)
+  }
+
+  card.append(body)
+  return card
 }
 
 function jobCard(raw) {
@@ -217,22 +329,21 @@ function renderFleet(drawer) {
   const key = JSON.stringify(state.fleet)
   if (container.dataset.renderKey === key) return
   container.dataset.renderKey = key
-  if (!state.fleet.available) {
-    container.hidden = true
-    container.replaceChildren()
-    return
-  }
   container.hidden = false
   container.replaceChildren()
   const count = state.fleet.nodes.length
   const head = node(
     "div",
-    "coj-fleet-head",
-    `On-Prem Fleet · ${count} node${count === 1 ? "" : "s"}`,
+    "coj-section-head",
+    `1. On-Prem Fleet · ${count} node${count === 1 ? "" : "s"}`,
   )
   container.append(head)
+  if (!state.fleet.available) {
+    container.append(node("div", "coj-section-empty", "Fleet registry unavailable"))
+    return
+  }
   if (!count) {
-    container.append(node("div", "coj-fleet-empty", "No fleet nodes enrolled"))
+    container.append(node("div", "coj-section-empty", "No fleet nodes enrolled"))
     return
   }
   const list = node("ul", "coj-fleet-list")
@@ -250,14 +361,69 @@ function renderFleet(drawer) {
   container.append(list)
 }
 
+function renderReservations(drawer) {
+  const container = drawer.querySelector("[data-reservations]")
+  if (!container) return
+  const key = JSON.stringify({
+    reservations: state.reservations,
+    stopping: [...state.stoppingReservations],
+  })
+  if (container.dataset.renderKey === key) return
+  container.dataset.renderKey = key
+  container.hidden = false
+  container.replaceChildren()
+  const items = state.reservations.reservations || []
+  container.append(
+    node(
+      "div",
+      "coj-section-head",
+      `2. Active Cloud Reservations · ${items.length}`,
+    ),
+  )
+  if (!items.length) {
+    container.append(node("div", "coj-section-empty", "No active cloud reservations"))
+    return
+  }
+  const list = node("ul", "coj-fleet-list")
+  for (const raw of items) {
+    const view = raw.subtitle ? raw : reservationView(raw)
+    const row = node("li", "coj-fleet-node")
+    const top = node("div", "coj-fleet-top")
+    top.append(
+      node("strong", "coj-fleet-name", view.title),
+      node("span", `coj-fleet-status coj-fleet-${view.status.toLowerCase()}`, view.status),
+    )
+    row.append(top, node("div", "coj-fleet-meta", view.subtitle))
+    if (view.canStop) {
+      const stopBtn = node(
+        "button",
+        "coj-stop-pool",
+        state.stoppingReservations.has(view.id) ? "Stopping…" : "Stop Pool Now",
+      )
+      stopBtn.type = "button"
+      stopBtn.disabled = state.stoppingReservations.has(view.id)
+      stopBtn.addEventListener("click", (event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        void stopReservation(view.id)
+      })
+      row.append(stopBtn)
+    }
+    list.append(row)
+  }
+  container.append(list)
+}
+
 function renderJobs(force = false) {
   const drawer = panel()
   if (!drawer) return
   renderFleet(drawer)
+  renderReservations(drawer)
   const list = drawer.querySelector("[data-jobs]")
   const status = drawer.querySelector("[data-status]")
   const count = document.getElementById(BUTTON_ID)?.querySelector("[data-count]")
-  const activeCount = state.jobs.filter((job) => !job.terminal).length
+  const activeCount = state.jobs.filter((job) => !job.terminal).length +
+    state.groups.filter((g) => !g.terminal).length
   if (count) count.textContent = activeCount ? String(activeCount) : ""
   if (status) {
     status.textContent = state.error
@@ -269,26 +435,35 @@ function renderJobs(force = false) {
           : "No active cloud jobs"
     status.dataset.error = String(Boolean(state.error))
   }
-  const renderKey = JSON.stringify(state.jobs)
+  const renderKey = JSON.stringify({
+    jobs: state.jobs,
+    groups: state.groups,
+    loaded: state.loaded,
+    cancelling: [...state.cancelling],
+    cancellingGroups: [...state.cancellingGroups],
+  })
   if (!force && list.dataset.renderKey === renderKey) return
   list.dataset.renderKey = renderKey
   list.replaceChildren()
-  if (!state.jobs.length && state.loaded) {
+  list.append(node("div", "coj-section-head coj-jobs-head", "3. Partition Jobs & Groups"))
+  if (!state.jobs.length && !state.groups.length && state.loaded) {
     list.append(node("div", "coj-empty", "Cloud jobs will appear here after preflight."))
     return
   }
+  for (const group of state.groups) list.append(groupCard(group))
   for (const item of state.jobs) list.append(jobCard(item))
 }
 
 function scheduleRefresh() {
   if (state.timer) globalThis.clearTimeout(state.timer)
-  state.timer = globalThis.setTimeout(() => void refreshJobs(), pollDelay(state.jobs))
+  const active = hasActiveJobs(state.jobs) ||
+    state.groups.some((g) => !g.terminal) ||
+    (state.reservations.reservations || []).some((r) => r.canStop)
+  state.timer = globalThis.setTimeout(() => void refreshJobs(), pollDelay(active ? [{ terminal: false }] : []))
 }
 
 async function refreshFleetNodes() {
   try {
-    // Proxies GET /api/fleet/nodes on the coordinator; degrades silently when
-    // talking to an older coordinator that does not expose fleet routes yet.
     const response = await api.fetchApi(FLEET_NODES_ROUTE)
     if (!response.ok) {
       state.fleet = { available: false, nodes: [] }
@@ -301,6 +476,20 @@ async function refreshFleetNodes() {
   }
 }
 
+async function refreshReservations() {
+  try {
+    const response = await api.fetchApi(RESERVATIONS_ROUTE)
+    if (!response.ok) {
+      state.reservations = { available: false, reservations: [] }
+      return
+    }
+    const payload = await response.json()
+    state.reservations = normalizeReservations(payload)
+  } catch {
+    state.reservations = { available: false, reservations: [] }
+  }
+}
+
 export async function refreshJobs(options = {}) {
   if (state.inFlight && !options.immediate) return
   state.inFlight = true
@@ -308,10 +497,12 @@ export async function refreshJobs(options = {}) {
     const [response] = await Promise.all([
       api.fetchApi(`${JOBS_ROUTE}?limit=20`),
       refreshFleetNodes(),
+      refreshReservations(),
     ])
     if (!response.ok) throw new Error("Cloud Offload coordinator is not available")
     const payload = await response.json()
     state.jobs = mergeJobPage(state.jobs, payload)
+    state.groups = normalizePartitionGroups(payload)
     state.loaded = true
     state.error = null
     if (hasActiveJobs(state.jobs) && savedOpenState() === null) setOpen(true, false)
@@ -335,19 +526,25 @@ function mountCloudJobs() {
     #${PANEL_ID} .coj-close{border:0;background:transparent;color:#cdd1da;font-size:22px;cursor:pointer}
     #${PANEL_ID} .coj-status{padding:9px 16px;color:#aeb5c3;border-bottom:1px solid #2b2f39}
     #${PANEL_ID} .coj-status[data-error="true"]{color:#f39aa2}
-    #${PANEL_ID} .coj-fleet{padding:10px 16px;border-bottom:1px solid #2b2f39;background:#1b1f27;display:grid;gap:6px}
-    #${PANEL_ID} .coj-fleet[hidden]{display:none}
-    #${PANEL_ID} .coj-fleet-head{font-size:12px;font-weight:600;color:#cfd6e4;text-transform:uppercase;letter-spacing:.04em}
-    #${PANEL_ID} .coj-fleet-empty{font-size:12px;color:#8e96a8}
+    #${PANEL_ID} .coj-section{padding:10px 16px;border-bottom:1px solid #2b2f39;background:#1b1f27;display:grid;gap:6px}
+    #${PANEL_ID} .coj-section[hidden]{display:none}
+    #${PANEL_ID} .coj-section-head{font-size:12px;font-weight:600;color:#cfd6e4;text-transform:uppercase;letter-spacing:.04em}
+    #${PANEL_ID} .coj-section-empty{font-size:12px;color:#8e96a8}
     #${PANEL_ID} .coj-fleet-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
-    #${PANEL_ID} .coj-fleet-node{padding:7px 9px;border:1px solid #323949;border-radius:6px;background:#222733;display:grid;gap:2px}
+    #${PANEL_ID} .coj-fleet-node{padding:7px 9px;border:1px solid #323949;border-radius:6px;background:#222733;display:grid;gap:4px}
     #${PANEL_ID} .coj-fleet-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
     #${PANEL_ID} .coj-fleet-name{color:#eef2fb}
     #${PANEL_ID} .coj-fleet-status{font-size:11px;padding:1px 6px;border-radius:999px;background:#2b3648;color:#b8d4ff;text-transform:lowercase}
-    #${PANEL_ID} .coj-fleet-status.coj-fleet-ready,#${PANEL_ID} .coj-fleet-status.coj-fleet-idle,#${PANEL_ID} .coj-fleet-status.coj-fleet-online{background:#1f3b2c;color:#7ee2a8}
+    #${PANEL_ID} .coj-fleet-status.coj-fleet-ready,#${PANEL_ID} .coj-fleet-status.coj-fleet-idle,#${PANEL_ID} .coj-fleet-status.coj-fleet-online,#${PANEL_ID} .coj-fleet-status.coj-fleet-active{background:#1f3b2c;color:#7ee2a8}
     #${PANEL_ID} .coj-fleet-status.coj-fleet-busy,#${PANEL_ID} .coj-fleet-status.coj-fleet-leased{background:#3d3018;color:#f2c46d}
     #${PANEL_ID} .coj-fleet-meta{font-size:12px;color:#9aa3b5}
-    #${PANEL_ID} .coj-list{overflow:auto;padding:10px;display:grid;gap:9px}
+    #${PANEL_ID} .coj-stop-pool{justify-self:start;border:1px solid #9f4f58;border-radius:5px;background:#512d32;color:#ffd8dc;padding:4px 9px;font-size:12px;cursor:pointer}
+    #${PANEL_ID} .coj-stop-pool:disabled{opacity:.55;cursor:default}
+    #${PANEL_ID} .coj-list{overflow:auto;padding:10px 16px;display:grid;gap:9px}
+    #${PANEL_ID} .coj-jobs-head{margin-bottom:2px}
+    #${PANEL_ID} .coj-chunk-list{list-style:none;margin:0;padding:0;display:grid;gap:4px}
+    #${PANEL_ID} .coj-chunk-row{display:flex;justify-content:space-between;font-size:12px;padding:4px 6px;border-radius:4px;background:#181b22}
+    #${PANEL_ID} .coj-chunk-status{color:#b8c7ff}
     #${PANEL_ID} .coj-card{border:1px solid #393e49;border-radius:8px;background:#20232a;overflow:hidden}
     #${PANEL_ID} .coj-card[data-open="true"]{border-color:#58647c}
     #${PANEL_ID} .coj-summary{display:flex;align-items:flex-start;gap:10px;padding:11px 12px}
@@ -396,12 +593,13 @@ function mountCloudJobs() {
   head.append(close)
   const status = node("div", "coj-status", "Loading jobs…")
   status.dataset.status = ""
-  const fleet = node("section", "coj-fleet")
+  const fleet = node("section", "coj-section coj-fleet")
   fleet.dataset.fleet = ""
-  fleet.hidden = true
+  const reservations = node("section", "coj-section coj-reservations")
+  reservations.dataset.reservations = ""
   const list = node("div", "coj-list")
   list.dataset.jobs = ""
-  drawer.append(head, status, fleet, list)
+  drawer.append(head, status, fleet, reservations, list)
 
   const button = node("button", "", "Cloud Jobs")
   button.id = BUTTON_ID

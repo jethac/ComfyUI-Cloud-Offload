@@ -406,6 +406,31 @@ function partitionNodePacks(partition, nodePacks) {
   return packs.length ? clone(packs) : null
 }
 
+const ROUTING_MODES = new Set(["auto", "on_prem_only", "cloud_cheapest", "cloud_fastest"])
+const SHARDING_MODES = new Set(["auto_safe", "execution_list_only", "force_batch_dim", "off"])
+const ALLOWED_IDLE_TTLS = new Set([0, 300, 900, 1800])
+
+function normalizeRoutingMode(value) {
+  const normalized = String(value || "auto").trim().toLowerCase()
+  return ROUTING_MODES.has(normalized) ? normalized : "auto"
+}
+
+function normalizeShardingMode(value) {
+  const normalized = String(value || "auto_safe").trim().toLowerCase()
+  return SHARDING_MODES.has(normalized) ? normalized : "auto_safe"
+}
+
+function normalizeMaxSlots(value) {
+  const parsed = Math.trunc(Number(value ?? 1))
+  if (!Number.isFinite(parsed) || parsed < 1) return 1
+  return Math.min(16, parsed)
+}
+
+function normalizeIdleTtl(value) {
+  const parsed = Math.trunc(Number(value ?? 0))
+  return ALLOWED_IDLE_TTLS.has(parsed) ? parsed : 0
+}
+
 export function compilePartition(prompt, partition, options = {}) {
   const {
     onPremPatterns = [],
@@ -413,16 +438,25 @@ export function compilePartition(prompt, partition, options = {}) {
     residencyClass = "cloud",
     assetManifest = null,
     nodePacks = null,
+    executionContracts = null,
     dagTaint = null,
   } = options
   const local = clone(prompt)
   const members = new Set(partition.members.map(String))
   const prefix = `__comfy_${safeId(partition.partition_id)}`
   const remote = {}
+  const routingMode = normalizeRoutingMode(partition.routing_mode)
+  const shardingMode = normalizeShardingMode(partition.sharding_mode)
+  const maxSlots = normalizeMaxSlots(partition.max_slots)
+  const idleTtlSeconds = normalizeIdleTtl(partition.idle_ttl_seconds)
   const gatewayInputs = {
     partition_json: "",
     provider: partition.provider || "auto",
     timeout_seconds: Number(partition.timeout_seconds || 3600),
+    routing_mode: routingMode,
+    sharding_mode: shardingMode,
+    max_slots: maxSlots,
+    idle_ttl_seconds: idleTtlSeconds,
   }
   const inputs = []
   const outputs = []
@@ -443,6 +477,10 @@ export function compilePartition(prompt, partition, options = {}) {
   gatewayInputs.provider = routing.provider
   const assets = partitionAssets(partition, assetManifest)
   const requiredPacks = partitionNodePacks(partition, nodePacks)
+  const executionContract =
+    executionContracts?.[partition.partition_id] ||
+    assetManifest?.[partition.partition_id]?.execution_contract ||
+    null
 
   for (const memberId of members) {
     const node = remote[memberId]
@@ -515,6 +553,7 @@ export function compilePartition(prompt, partition, options = {}) {
     // available: the coordinator's behaviour for a job without node_packs is
     // exactly what it was before node pack requirements existed.
     ...(requiredPacks ? { node_packs: requiredPacks } : {}),
+    ...(executionContract ? { execution_contract: clone(executionContract) } : {}),
     workflow: remote,
     inputs,
     outputs: outputs.map(({ extract_id, ...item }) => item),

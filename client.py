@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -500,6 +501,40 @@ class CloudOffloadClient:
     def submit_partition(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._json("POST", "/api/partitions", payload=payload, timeout=30)
 
+    def submit_partition_group(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._json("POST", "/api/partition-groups", payload=payload, timeout=30)
+
+    def partition_group_status(self, group_id: str) -> Dict[str, Any]:
+        return self._json(
+            "GET",
+            f"/api/partition-groups/{urllib.parse.quote(str(group_id), safe='')}",
+            timeout=15,
+        )
+
+    def cancel_partition_group(
+        self, group_id: str, chunk_index: int | None = None
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = (
+            {"chunk_index": int(chunk_index)} if chunk_index is not None else {}
+        )
+        return self._json(
+            "POST",
+            f"/api/partition-groups/{urllib.parse.quote(str(group_id), safe='')}/cancel",
+            payload=payload,
+            timeout=15,
+        )
+
+    def list_reservations(self) -> Dict[str, Any]:
+        return self._json("GET", "/api/reservations", timeout=15)
+
+    def stop_reservation(self, reservation_id: str) -> Dict[str, Any]:
+        return self._json(
+            "POST",
+            f"/api/reservations/{urllib.parse.quote(str(reservation_id), safe='')}/stop",
+            payload={},
+            timeout=30,
+        )
+
     def preflight_partition(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._json("POST", "/api/preflight", payload=payload, timeout=120)
 
@@ -968,6 +1003,41 @@ class CloudOffloadClient:
                     )
                 time.sleep(1)
 
+    def _download_bundle(
+        self,
+        artifact_id: str,
+        path: Path,
+        residency: str,
+        load_bundle: Any,
+    ) -> Any:
+        try:
+            self.download_partition_artifact(artifact_id, path, residency=residency)
+        except TypeError:
+            self.download_partition_artifact(artifact_id, path)
+        return load_bundle(path)
+
+    @staticmethod
+    def _selected_plan_for_decision(
+        report: Dict[str, Any], decision: Dict[str, Any], candidate_id: str
+    ) -> Dict[str, Any] | None:
+        curve = report.get("scaling_curve") or []
+        plan_id = decision.get("plan_id") or (report.get("recommendation") or {}).get("plan_id")
+        if plan_id:
+            for item in curve:
+                if isinstance(item, dict) and str(item.get("plan_id") or "") == str(plan_id):
+                    return item
+        for item in curve:
+            if (
+                isinstance(item, dict)
+                and item.get("candidate_id") == candidate_id
+                and item.get("recommended")
+            ):
+                return item
+        for cand in report.get("candidates") or []:
+            if isinstance(cand, dict) and str(cand.get("candidate_id") or "") == candidate_id:
+                return cand
+        return None
+
     def run_comfyui_partition(
         self,
         partition: Dict[str, Any],
@@ -975,25 +1045,72 @@ class CloudOffloadClient:
         *,
         provider: str = "auto",
         timeout_seconds: int = 3600,
+        routing_mode: str | None = None,
+        sharding_mode: str | None = None,
+        max_slots: int | None = None,
+        idle_ttl_seconds: int | None = None,
         progress_callback: Any | None = None,
         cancellation_event: threading.Event | None = None,
         confirmation_callback: Any | None = None,
     ) -> Dict[str, Any]:
         """Serialize inputs, execute a compiled partition, and restore outputs."""
         try:
-            from .partition_protocol import dump_bundle, load_bundle
+            from .partition_protocol import dump_bundle, load_bundle, pack_execution_values, unpack_execution_values
+            from .shard_slicer import (
+                merge_chunk_results,
+                plan_partition_sharding,
+                sanitize_conditioning,
+                slice_partition,
+            )
         except ImportError:
-            from partition_protocol import dump_bundle, load_bundle
+            from partition_protocol import dump_bundle, load_bundle, pack_execution_values, unpack_execution_values
+            from shard_slicer import (
+                merge_chunk_results,
+                plan_partition_sharding,
+                sanitize_conditioning,
+                slice_partition,
+            )
 
         if cancellation_event is not None and cancellation_event.is_set():
             raise CloudOffloadError("Cloud partition was cancelled before rental")
         _throw_if_processing_interrupted()
+        eff_routing_mode = (
+            str(routing_mode or partition.get("routing_mode") or "auto").strip() or "auto"
+        )
+        eff_sharding_mode = (
+            str(sharding_mode or partition.get("sharding_mode") or "auto_safe").strip()
+            or "auto_safe"
+        )
+        eff_max_slots = max(
+            1,
+            min(
+                16,
+                int(
+                    max_slots
+                    if max_slots is not None
+                    else (partition.get("max_slots") or 1)
+                ),
+            ),
+        )
+        eff_idle_ttl = int(
+            idle_ttl_seconds
+            if idle_ttl_seconds is not None
+            else (partition.get("idle_ttl_seconds") or 0)
+        )
         is_on_prem = (
             str(partition.get("residency") or "").strip().lower() == "on-prem"
             or str(provider or "").strip().lower() == "fleet"
-            or str(partition.get("routing_mode") or "").strip().lower() == "on_prem_only"
+            or eff_routing_mode.lower() == "on_prem_only"
         )
         residency = "on-prem" if is_on_prem else "cloud"
+        shard_plan = plan_partition_sharding(
+            partition,
+            boundary_values,
+            sharding_mode=eff_sharding_mode,
+        )
+        work_units = int(shard_plan["work_units"])
+        batch_size = int(shard_plan["batch_size"])
+
         with tempfile.TemporaryDirectory(prefix="cloud-offload-partition-") as temporary:
             root = Path(temporary)
             declared_assets = partition.get("assets") or []
@@ -1001,8 +1118,27 @@ class CloudOffloadClient:
             registered_cas: set[str] = set()
             if is_on_prem and declared_assets:
                 registered_cas, _ = self._register_local_cas_assets(declared_assets)
-            input_artifacts: Dict[str, str] = {}
+            input_types = {
+                str(item["key"]): str(item.get("type") or "").strip().upper()
+                for item in partition.get("inputs") or ()
+                if isinstance(item, dict) and item.get("key")
+            }
+            sanitized_boundary = dict(boundary_values)
             for boundary_key, value in boundary_values.items():
+                if input_types.get(boundary_key) == "CONDITIONING":
+                    if isinstance(value, dict) and value.get("schema") == "comfy.partition.execution.v1":
+                        sanitized_boundary[boundary_key] = pack_execution_values(
+                            [
+                                sanitize_conditioning(item, residency=residency)
+                                for item in unpack_execution_values(value)
+                            ]
+                        )
+                    else:
+                        sanitized_boundary[boundary_key] = sanitize_conditioning(
+                            value, residency=residency
+                        )
+            input_artifacts: Dict[str, str] = {}
+            for boundary_key, value in sanitized_boundary.items():
                 path = root / f"{boundary_key}.part"
                 dump_bundle(value, path)
                 uploaded = self._upload_artifact_with_residency(path, residency)
@@ -1014,13 +1150,17 @@ class CloudOffloadClient:
                 progress_callback(
                     {"type": "preflight_started", "overall_progress": 0}
                 )
-            report = self.preflight_partition(
-                {
-                    "partition": partition,
-                    "input_artifacts": input_artifacts,
-                    "provider": provider,
-                }
-            )
+            preflight_request = {
+                "partition": partition,
+                "input_artifacts": input_artifacts,
+                "provider": provider,
+                "work_units": work_units,
+                "routing_mode": eff_routing_mode,
+                "max_slots": eff_max_slots,
+                "idle_ttl_seconds": eff_idle_ttl,
+                "batch_size": batch_size,
+            }
+            report = self.preflight_partition(preflight_request)
             unresolved = []
             for issue in report.get("blockers") or []:
                 if issue.get("code") == "unresolved_assets":
@@ -1044,7 +1184,12 @@ class CloudOffloadClient:
                             self._upload_declared_assets(fallback, residency=residency)
                 else:
                     self._upload_declared_assets(bootstrap, residency=residency)
-                report = self.preflight_partition({"partition": partition, "input_artifacts": input_artifacts, "provider": provider})
+                report = self.preflight_partition(preflight_request)
+
+            submitted_group_id: str | None = None
+            submitted_chunks: list[dict[str, Any]] = []
+            job: Dict[str, Any] | None = None
+
             while True:
                 state = str(report.get("status") or "")
                 if state not in {"ready", "ready_with_preparation"}:
@@ -1097,18 +1242,128 @@ class CloudOffloadClient:
                     raise CloudOffloadError(
                         "The selected GPU is not in the current preflight report"
                     )
-                submit_payload = {
-                    "partition": partition,
-                    "input_artifacts": input_artifacts,
-                    "provider": provider,
-                    "timeout_seconds": int(timeout_seconds),
-                    "preflight_id": report["preflight_id"],
-                    "manifest_digest": report["manifest_digest"],
-                    "candidate_id": candidate_id,
-                    "confirmation_action": str(
-                        decision.get("action") or "policy_skip"
+
+                selected_plan = self._selected_plan_for_decision(
+                    report, decision, candidate_id
+                )
+                selected_slots = int(
+                    decision.get("selected_slots")
+                    or (selected_plan or {}).get("total_slots")
+                    or (selected_plan or {}).get("slots")
+                    or recommendation.get("total_slots")
+                    or 1
+                )
+                chunk_size = max(
+                    1,
+                    int(
+                        (selected_plan or {}).get("chunk_size")
+                        or (selected_plan or {}).get("micro_batch_size")
+                        or 1
                     ),
-                }
+                )
+                planned_chunks = int(
+                    (selected_plan or {}).get("chunks")
+                    or (selected_plan or {}).get("num_chunks")
+                    or (
+                        ((work_units + chunk_size - 1) // chunk_size)
+                        if selected_slots > 1
+                        else 1
+                    )
+                )
+                use_partition_group = (
+                    eff_sharding_mode != "off"
+                    and work_units > 1
+                    and (selected_slots > 1 or planned_chunks > 1)
+                )
+
+                if use_partition_group:
+                    group_id = f"grp-{uuid.uuid4().hex[:12]}"
+                    chunks = slice_partition(
+                        partition,
+                        boundary_values,
+                        sharding_mode=eff_sharding_mode,
+                        chunk_size=chunk_size,
+                        group_id=group_id,
+                        residency=residency,
+                    )
+                    uploaded_by_sha: dict[str, str] = {}
+                    chunk_payloads: list[dict[str, Any]] = []
+                    for chunk in chunks:
+                        c_idx = int(chunk["chunk_index"])
+                        chunk_artifacts: Dict[str, str] = {}
+                        for b_key, b_val in chunk["boundary_values"].items():
+                            c_path = root / f"chunk-{c_idx}-{b_key}.part"
+                            meta = dump_bundle(b_val, c_path)
+                            bundle_digest = meta["sha256"]
+                            if bundle_digest in uploaded_by_sha:
+                                chunk_artifacts[b_key] = uploaded_by_sha[bundle_digest]
+                            else:
+                                uploaded = self._upload_artifact_with_residency(
+                                    c_path, residency
+                                )
+                                uploaded_by_sha[bundle_digest] = uploaded["artifact_id"]
+                                chunk_artifacts[b_key] = uploaded["artifact_id"]
+                        chunk_payloads.append(
+                            {
+                                "chunk_index": c_idx,
+                                "l_index": int(chunk["l_index"]),
+                                "b_start": int(chunk["b_start"]),
+                                "b_count": int(chunk["b_count"]),
+                                "shard_digest": chunk["shard_digest"],
+                                "partition": chunk["partition"],
+                                "input_artifacts": chunk_artifacts,
+                            }
+                        )
+
+                    effective_idle_ttl = (
+                        int(decision["idle_ttl_seconds"])
+                        if decision.get("idle_ttl_seconds") is not None
+                        else eff_idle_ttl
+                    )
+                    submit_payload: Dict[str, Any] = {
+                        "group_id": group_id,
+                        "partition_id": partition.get("partition_id"),
+                        "provider": provider,
+                        "routing_mode": eff_routing_mode,
+                        "sharding_mode": eff_sharding_mode,
+                        "max_slots": eff_max_slots,
+                        "idle_ttl_seconds": effective_idle_ttl,
+                        "residency": residency,
+                        "timeout_seconds": int(timeout_seconds),
+                        "preflight_id": report["preflight_id"],
+                        "manifest_digest": report["manifest_digest"],
+                        "candidate_id": candidate_id,
+                        "selected_slots": selected_slots,
+                        "confirmation_action": str(
+                            decision.get("action") or "policy_skip"
+                        ),
+                        "chunks": chunk_payloads,
+                    }
+                    if decision.get("plan_id") or (selected_plan or {}).get("plan_id"):
+                        submit_payload["plan_id"] = decision.get("plan_id") or (
+                            selected_plan or {}
+                        ).get("plan_id")
+                    alloc_digest = decision.get("allocation_plan_digest") or (
+                        selected_plan or {}
+                    ).get("allocation_plan_digest")
+                    if alloc_digest:
+                        submit_payload["allocation_plan_digest"] = alloc_digest
+                    if decision.get("max_cost_usd") is not None:
+                        submit_payload["max_cost_usd"] = decision["max_cost_usd"]
+                else:
+                    submit_payload = {
+                        "partition": partition,
+                        "input_artifacts": input_artifacts,
+                        "provider": provider,
+                        "timeout_seconds": int(timeout_seconds),
+                        "preflight_id": report["preflight_id"],
+                        "manifest_digest": report["manifest_digest"],
+                        "candidate_id": candidate_id,
+                        "confirmation_action": str(
+                            decision.get("action") or "policy_skip"
+                        ),
+                    }
+
                 revised_report = None
                 while True:
                     if cancellation_event is not None and cancellation_event.is_set():
@@ -1117,7 +1372,14 @@ class CloudOffloadClient:
                         )
                     _throw_if_processing_interrupted()
                     try:
-                        job = self.submit_partition(submit_payload)
+                        if use_partition_group:
+                            group_resp = self.submit_partition_group(submit_payload)
+                            submitted_group_id = str(
+                                group_resp.get("group_id") or submit_payload["group_id"]
+                            )
+                            submitted_chunks = chunks
+                        else:
+                            job = self.submit_partition(submit_payload)
                         break
                     except CloudOffloadError as exc:
                         revised = exc.details.get("revised_preflight")
@@ -1166,6 +1428,90 @@ class CloudOffloadClient:
                                 }
                             )
                 break
+
+            if submitted_group_id is not None:
+                deadline = time.monotonic() + int(timeout_seconds)
+                while True:
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        try:
+                            self.cancel_partition_group(submitted_group_id)
+                        finally:
+                            raise CloudOffloadError("Cloud partition group was cancelled")
+                    try:
+                        _throw_if_processing_interrupted()
+                    except Exception:
+                        try:
+                            self.cancel_partition_group(submitted_group_id)
+                        finally:
+                            raise
+                    group_status = self.partition_group_status(submitted_group_id)
+                    chunk_statuses = group_status.get("chunks") or []
+                    if progress_callback is not None:
+                        total_c = max(1, len(chunk_statuses) or len(submitted_chunks))
+                        done_c = sum(
+                            1 for c in chunk_statuses if c.get("status") == "completed"
+                        )
+                        overall = group_status.get("progress")
+                        if overall is None:
+                            overall = int(round((done_c / total_c) * 100))
+                        progress_callback(
+                            {
+                                "type": "partition_group_progress",
+                                "group_id": submitted_group_id,
+                                "overall_progress": max(0, min(100, int(overall))),
+                                "completed_chunks": done_c,
+                                "total_chunks": total_c,
+                            }
+                        )
+                    g_state = str(group_status.get("status") or "")
+                    if g_state == "completed" or (
+                        chunk_statuses
+                        and all(c.get("status") == "completed" for c in chunk_statuses)
+                    ):
+                        chunk_results: list[dict[str, Any]] = []
+                        for idx, c_status in enumerate(chunk_statuses):
+                            c_idx = int(c_status.get("chunk_index", idx))
+                            c_res = c_status.get("result") or {}
+                            c_values: Dict[str, Any] = {}
+                            out_arts = (
+                                c_res.get("output_artifacts")
+                                or c_status.get("output_artifacts")
+                                or {}
+                            )
+                            for b_key, artifact_id in out_arts.items():
+                                c_out_path = root / f"result-chunk-{c_idx}-{b_key}.part"
+                                c_values[b_key] = self._download_bundle(
+                                    artifact_id, c_out_path, residency, load_bundle
+                                )
+                            chunk_results.append(
+                                {
+                                    "chunk_index": c_idx,
+                                    "values": c_values,
+                                    "files": c_res.get("files") or c_status.get("files") or [],
+                                }
+                            )
+                        merged = merge_chunk_results(
+                            partition, chunk_results, submitted_chunks
+                        )
+                        return {
+                            **group_status,
+                            **merged,
+                            "group_id": submitted_group_id,
+                            "job_id": group_status.get("job_id") or submitted_group_id,
+                        }
+                    if g_state in {"failed", "dead_letter"}:
+                        raise CloudOffloadError(
+                            group_status.get("error") or "Cloud partition group failed"
+                        )
+                    if g_state in {"cancelled", "cancel_requested"}:
+                        raise CloudOffloadError("Cloud partition group was cancelled")
+                    if time.monotonic() >= deadline:
+                        raise CloudOffloadError(
+                            f"Cloud partition group {submitted_group_id} exceeded {timeout_seconds}s"
+                        )
+                    time.sleep(1)
+
+            assert job is not None
             job_id = job["job_id"]
             deadline = time.monotonic() + int(timeout_seconds)
             event_cursor = 0
@@ -1209,11 +1555,9 @@ class CloudOffloadClient:
                     values = {}
                     for boundary_key, artifact_id in (result.get("output_artifacts") or {}).items():
                         path = root / f"result-{boundary_key}.part"
-                        try:
-                            self.download_partition_artifact(artifact_id, path, residency=residency)
-                        except TypeError:
-                            self.download_partition_artifact(artifact_id, path)
-                        values[boundary_key] = load_bundle(path)
+                        values[boundary_key] = self._download_bundle(
+                            artifact_id, path, residency, load_bundle
+                        )
                     return {**result, "values": values, "job_id": job_id}
                 if state in {"failed", "dead_letter"}:
                     raise CloudOffloadError(status.get("error") or "Cloud partition failed")

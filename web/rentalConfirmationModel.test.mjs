@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 
 import {
   bindApiFetch,
+  buildScalingCurveView,
   byteSize,
   candidateView,
   durationRange,
@@ -58,4 +59,56 @@ test("builds the safe candidate view with cache and rationale", () => {
     confidence: "medium",
     rationale: ["Fastest expected result."],
   })
+})
+
+test("builds Pareto scaling curve view with topology, waves, and k>1 confirmation guard", () => {
+  const curve = buildScalingCurveView({
+    work_units: 8,
+    recommendation: { candidate_id: "cand-1", plan_id: "plan-k4", total_slots: 4 },
+    scaling_curve: [
+      {
+        plan_id: "plan-k1",
+        candidate_id: "cand-1",
+        pods: 1,
+        gpus_per_pod: 1,
+        total_slots: 1,
+        waves: 8,
+        wall_time_seconds: 240,
+        total_cost_usd: 0.12,
+        recommended: false,
+      },
+      {
+        plan_id: "plan-k4",
+        candidate_id: "cand-1",
+        pods: 2,
+        gpus_per_pod: 2,
+        total_slots: 4,
+        waves: 2,
+        wall_time_seconds: [65, 80],
+        total_cost_usd: [0.14, 0.18],
+        recommended: true,
+        allocation_plan_digest: "sha256:" + "a".repeat(64),
+      },
+    ],
+  })
+
+  assert.equal(curve.plans.length, 2)
+  assert.equal(curve.recommended_plan_id, "plan-k4")
+  assert.equal(curve.requires_explicit_confirm, true)
+  assert.equal(curve.serial_batch_tip, null)
+  assert.equal(curve.plans[0].topology, "1×1 = 1 slot")
+  assert.equal(curve.plans[0].waves_label, "8 waves")
+  assert.equal(curve.plans[1].topology, "2×2 = 4 slots")
+  assert.equal(curve.plans[1].waves_label, "2 waves")
+  assert.equal(curve.plans[1].recommended, true)
+  assert.match(curve.plans[1].label, /2×2 = 4 slots · 2 waves · 1\.1 min–1\.3 min · \$0\.14–\$0\.18 · Recommended/)
+})
+
+test("shows a 1-line batch_size tip when work_units is 1", () => {
+  const curve = buildScalingCurveView({
+    work_units: 1,
+    scaling_curve: [{ plan_id: "plan-1", pods: 1, gpus_per_pod: 1, total_slots: 1, waves: 1, wall_time_seconds: 30, total_cost_usd: 0.03, recommended: true }],
+  })
+  assert.equal(curve.requires_explicit_confirm, false)
+  assert.match(curve.serial_batch_tip, /raise batch_size above 1/i)
 })

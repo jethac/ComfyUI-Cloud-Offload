@@ -91,6 +91,17 @@ def _register_routes() -> None:
         # settings. The coordinator rejects secret fields itself.
         return await _proxy(client.update_config, await _read_body(request))
 
+    @PromptServer.instance.routes.get("/cloud_offload/confirmations/pending")
+    async def cloud_offload_pending_confirmations(request):
+        if __package__:
+            from .confirmation import confirmation_broker
+        else:
+            from confirmation import confirmation_broker
+
+        return web.json_response(
+            {"confirmations": confirmation_broker.pending_requests()}
+        )
+
     @PromptServer.instance.routes.post(
         "/cloud_offload/confirmations/{confirmation_id}"
     )
@@ -149,6 +160,51 @@ def _register_routes() -> None:
                 {"nodes": [], "available": False, "error": str(exc)},
                 status=502,
             )
+        return web.json_response(payload)
+
+    @PromptServer.instance.routes.get("/cloud_offload/reservations")
+    async def cloud_offload_reservations(request):
+        """Proxy GET /api/reservations, degrading gracefully on older coordinators."""
+        import asyncio
+
+        try:
+            payload = await asyncio.to_thread(client.list_reservations)
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                return web.json_response({"reservations": []})
+            return web.json_response(
+                {"reservations": [], "error": str(exc)},
+                status=502,
+            )
+        return web.json_response(payload)
+
+    @PromptServer.instance.routes.post(
+        "/cloud_offload/reservations/{reservation_id}/stop"
+    )
+    async def cloud_offload_stop_reservation(request):
+        reservation_id = request.match_info["reservation_id"]
+        return await _proxy(client.stop_reservation, reservation_id)
+
+    @PromptServer.instance.routes.post(
+        "/cloud_offload/partition-groups/{group_id}/cancel"
+    )
+    async def cloud_offload_cancel_partition_group(request):
+        import asyncio
+
+        group_id = request.match_info["group_id"]
+        body = await _read_body(request)
+        chunk_index = body.get("chunk_index") if isinstance(body, dict) else None
+        if chunk_index is None and "chunk_index" in request.query:
+            try:
+                chunk_index = int(request.query["chunk_index"])
+            except (TypeError, ValueError):
+                return web.json_response({"error": "Invalid chunk_index"}, status=400)
+        try:
+            payload = await asyncio.to_thread(
+                client.cancel_partition_group, group_id, chunk_index=chunk_index
+            )
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=502)
         return web.json_response(payload)
 
     @PromptServer.instance.routes.post("/cloud_offload/jobs/{job_id}/cancel")
@@ -277,12 +333,17 @@ def _register_routes() -> None:
         if __package__:
             from .asset_manifest import build_manifest
             from .node_requirements import build_node_requirements
+            from .shard_analysis import analyze_partition_execution_contract
         else:
             from asset_manifest import build_manifest
             from node_requirements import build_node_requirements
+            from shard_analysis import analyze_partition_execution_contract
 
         body = await _read_body(request)
+        workflow = body.get("workflow")
         prompt = body.get("prompt")
+        if prompt is None and isinstance(workflow, dict) and "nodes" not in workflow:
+            prompt = workflow
         member_ids = body.get("member_ids")
         model_sources = body.get("model_sources") or []
         if not isinstance(prompt, dict) or not isinstance(member_ids, list):
@@ -310,6 +371,21 @@ def _register_routes() -> None:
             logging.getLogger(__name__).warning(
                 "Cloud Offload could not determine required node packs: %s", exc
             )
+        contract_graph = (
+            workflow
+            if isinstance(workflow, dict) and "nodes" not in workflow
+            else prompt
+        )
+        if isinstance(contract_graph, dict) and isinstance(member_ids, list):
+            try:
+                payload["execution_contract"] = await asyncio.to_thread(
+                    analyze_partition_execution_contract, contract_graph, member_ids
+                )
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Cloud Offload could not determine shard execution contract: %s",
+                    exc,
+                )
         return web.json_response(payload)
 
     @PromptServer.instance.routes.post(

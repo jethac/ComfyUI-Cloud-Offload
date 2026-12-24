@@ -189,14 +189,23 @@ export function fleetNodeView(item = {}) {
   const arch = item.arch ? String(item.arch) : null
   const status = String(item.status || item.state || "online")
   const derpDegraded = Boolean(item.derp_degraded || item.tailscale_derp_degraded)
+  const tags = Array.isArray(item.tags) ? item.tags.map(String).filter(Boolean) : []
   const vramText = vram !== null ? `${vram.toFixed(1)} GiB free` : null
-  const parts = [gpu, arch, vramText, "$0.00/hr", derpDegraded ? "DERP relay" : null].filter(Boolean)
+  const parts = [
+    gpu,
+    arch,
+    vramText,
+    "$0.00/hr",
+    tags.length ? tags.join(", ") : null,
+    derpDegraded ? "DERP relay" : null,
+  ].filter(Boolean)
   return {
     id: String(item.node_id || item.id || item.hostname || item.name || ""),
     name: String(item.name || item.hostname || item.node_id || item.id || "Fleet node"),
     gpu,
     arch,
     vramGb: vram,
+    tags,
     status,
     derpDegraded,
     hourly: "$0.00/hr",
@@ -219,6 +228,123 @@ export function normalizeFleetNodes(payload) {
   return {
     available: true,
     nodes: raw.filter((item) => item && typeof item === "object").map(fleetNodeView),
+  }
+}
+
+export function reservationView(item = {}) {
+  const id = String(item.reservation_id || item.id || "")
+  const provider = String(item.provider || "Provider")
+  const gpu = String(item.gpu_type || item.gpu || "GPU")
+  const region = String(item.region || item.datacenter_id || "Region auto")
+  const readySlots = Math.max(0, Math.trunc(Number(item.ready_slots ?? 0) || 0))
+  const totalSlots = Math.max(0, Math.trunc(Number(item.total_slots ?? item.slots ?? 0) || 0))
+  const idleTtlSeconds = Math.max(0, Math.trunc(Number(item.idle_ttl_seconds ?? 0) || 0))
+  const accruedSpendUsd = number(item.accrued_spend_usd ?? item.live_spend_usd)
+  const status = String(item.status || "active")
+  const terminal = ["closed", "terminated", "terminating", "stopped"].includes(
+    status.toLowerCase(),
+  )
+  const idleTtlLabel =
+    idleTtlSeconds > 0 ? `TTL ${formatDuration(idleTtlSeconds)}` : "TTL 0s"
+  const spendLabel =
+    accruedSpendUsd !== null ? `${formatMoney(accruedSpendUsd)} accrued` : "$0.00 accrued"
+  return {
+    id,
+    title: `${provider} · ${gpu}`,
+    provider,
+    gpu,
+    region,
+    readySlots,
+    totalSlots,
+    slotsLabel: `${readySlots}/${totalSlots} slots ready`,
+    idleTtlSeconds,
+    idleTtlLabel,
+    accruedSpendUsd,
+    spendLabel,
+    status,
+    canStop: Boolean(id && !terminal),
+    subtitle: `${region} · ${readySlots}/${totalSlots} slots ready · ${idleTtlLabel} · ${spendLabel}`,
+  }
+}
+
+export function normalizeReservations(payload) {
+  if (!payload || typeof payload !== "object" || payload.available === false) {
+    return { available: false, reservations: [] }
+  }
+  const raw = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload.reservations)
+      ? payload.reservations
+      : null
+  if (!raw) return { available: false, reservations: [] }
+  return {
+    available: true,
+    reservations: raw
+      .filter((item) => item && typeof item === "object")
+      .map(reservationView),
+  }
+}
+
+export function partitionGroupView(group = {}) {
+  const chunks = (Array.isArray(group.chunks) ? group.chunks : []).map((chunk = {}, idx) => {
+    const status = String(chunk.status || "queued")
+    return {
+      chunkIndex: Number(chunk.chunk_index ?? idx),
+      status,
+      slotId: chunk.slot_id || chunk.lease_id || chunk.worker_id || null,
+      progress: Math.max(0, Math.min(100, number(chunk.progress) ?? (status === "completed" ? 100 : 0))),
+    }
+  })
+  const totalChunks = Math.max(chunks.length, Number(group.total_chunks || 0))
+  const completedChunks = chunks.length
+    ? chunks.filter((c) => c.status === "completed").length
+    : Number(group.completed_chunks || 0)
+  const status = String(group.status || "running")
+  const terminal = ["completed", "failed", "dead_letter", "cancelled"].includes(
+    status.toLowerCase(),
+  )
+  const progress =
+    number(group.progress) ??
+    (totalChunks > 0 ? Math.round((completedChunks / totalChunks) * 100) : 0)
+  return {
+    groupId: String(group.group_id || group.id || ""),
+    partitionId: group.partition_id ? String(group.partition_id) : null,
+    provider: String(group.provider || "auto"),
+    status,
+    terminal,
+    progress: Math.max(0, Math.min(100, progress)),
+    totalChunks,
+    completedChunks,
+    summary: `${completedChunks}/${totalChunks} chunks · ${status}`,
+    chunks,
+    canCancel: Boolean(!terminal && !group.cancellation_requested),
+  }
+}
+
+export function normalizePartitionGroups(page = {}) {
+  const raw = Array.isArray(page?.partition_groups)
+    ? page.partition_groups
+    : Array.isArray(page?.groups)
+      ? page.groups
+      : []
+  return raw.filter((item) => item && typeof item === "object").map(partitionGroupView)
+}
+
+export function buildOffloadDrawerModel({
+  fleetPayload = null,
+  reservationsPayload = null,
+  jobPage = null,
+} = {}) {
+  const fleet = normalizeFleetNodes(fleetPayload)
+  const reservations = normalizeReservations(reservationsPayload)
+  const jobs = jobPage?.jobs ? mergeJobPage([], jobPage).map(jobView) : []
+  const groups = normalizePartitionGroups(jobPage || {})
+  return {
+    sections: [
+      { id: "fleet", title: "On-Prem Fleet", ...fleet },
+      { id: "reservations", title: "Active Cloud Reservations", ...reservations },
+      { id: "jobs_and_groups", title: "Partition Jobs & Groups", groups, jobs },
+    ],
   }
 }
 

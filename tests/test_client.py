@@ -1331,3 +1331,142 @@ def test_fleet_nodes_client_calls_coordinator_route(monkeypatch):
     instance = CloudOffloadClient('http://coordinator.invalid')
     assert instance.fleet_nodes() == {'nodes': [{'node_id': 'nucbox-strixhalo'}]}
     assert calls == [('GET', '/api/fleet/nodes')]
+
+
+def test_reservation_and_partition_group_client_methods(monkeypatch):
+    calls = []
+
+    def fake_json(self, method, path, payload=None, **kwargs):
+        calls.append((method, path, payload))
+        return {'ok': True}
+
+    monkeypatch.setattr(client_module.CloudOffloadClient, '_json', fake_json)
+    c = CloudOffloadClient('http://coordinator.invalid')
+    c.list_reservations()
+    c.stop_reservation('res-1')
+    c.submit_partition_group({'group_id': 'grp-1'})
+    c.partition_group_status('grp-1')
+    c.cancel_partition_group('grp-1')
+    c.cancel_partition_group('grp-1', chunk_index=2)
+
+    assert calls == [
+        ('GET', '/api/reservations', None),
+        ('POST', '/api/reservations/res-1/stop', {}),
+        ('POST', '/api/partition-groups', {'group_id': 'grp-1'}),
+        ('GET', '/api/partition-groups/grp-1', None),
+        ('POST', '/api/partition-groups/grp-1/cancel', {}),
+        ('POST', '/api/partition-groups/grp-1/cancel', {'chunk_index': 2}),
+    ]
+
+
+def test_run_comfyui_partition_multi_slot_group_slices_and_reassembles(monkeypatch, tmp_path):
+    import torch
+    from partition_protocol import dump_bundle, pack_execution_values, unpack_execution_values
+
+    c = CloudOffloadClient(base_url='http://127.0.0.1:11501')
+    stored = {}
+
+    def fake_upload(path, residency='cloud'):
+        content = Path(path).read_bytes()
+        aid = f'art-{len(stored)}-{residency}'
+        stored[aid] = (content, residency)
+        return {'artifact_id': aid}
+
+    def fake_download(artifact_id, path, residency='cloud'):
+        content, expected_residency = stored[artifact_id]
+        assert residency == expected_residency
+        Path(path).write_bytes(content)
+        return Path(path)
+
+    preflight_calls = []
+    group_submissions = []
+
+    def fake_preflight(payload):
+        preflight_calls.append(payload)
+        return {
+            'schema': 'cloud-offload.preflight.v1',
+            'preflight_id': 'pf-1',
+            'manifest_digest': 'sha256:' + 'd' * 64,
+            'status': 'ready',
+            'recommendation': {'candidate_id': 'cand-1', 'plan_id': 'plan-k2', 'total_slots': 2},
+            'candidates': [{'candidate_id': 'cand-1', 'provider': 'runpod', 'gpu_type': 'RTX 4090'}],
+            'scaling_curve': [
+                {'plan_id': 'plan-k2', 'candidate_id': 'cand-1', 'total_slots': 2, 'chunk_size': 2, 'chunks': 2}
+            ],
+            'confirmation': {'required': True, 'countdown_seconds': 0},
+        }
+
+    def fake_submit_group(payload):
+        group_submissions.append(payload)
+        # Prepare deterministic chunk outputs for chunks 0 and 1
+        for chunk in payload['chunks']:
+            idx = chunk['chunk_index']
+            t = torch.full((2, 4, 4, 3), float(idx + 1))
+            out_path = tmp_path / f'out-{idx}.part'
+            dump_bundle(pack_execution_values([t]), out_path)
+            stored[f'out-art-{idx}'] = (out_path.read_bytes(), 'cloud')
+        return {'group_id': payload['group_id'], 'status': 'queued'}
+
+    monkeypatch.setattr(c, 'upload_partition_artifact', fake_upload)
+    monkeypatch.setattr(c, 'download_partition_artifact', fake_download)
+    monkeypatch.setattr(c, 'preflight_partition', fake_preflight)
+    monkeypatch.setattr(c, 'submit_partition_group', fake_submit_group)
+    monkeypatch.setattr(
+        c,
+        'partition_group_status',
+        lambda gid: {
+            'group_id': gid,
+            'status': 'completed',
+            'chunks': [
+                {'chunk_index': 0, 'status': 'completed', 'result': {'output_artifacts': {'output_0000': 'out-art-0'}}},
+                {'chunk_index': 1, 'status': 'completed', 'result': {'output_artifacts': {'output_0000': 'out-art-1'}}},
+            ],
+        },
+    )
+    monkeypatch.setattr(client_module.time, 'sleep', lambda s: None)
+
+    partition = {
+        'schema': 'comfy.partition.job.v1',
+        'partition_id': 'part-sdxl',
+        'execution_contract': {'execution_list_eligible': True, 'tensor_batch_auto_safe': True, 'detected_batch_size': 4},
+        'workflow': {
+            '1': {'class_type': 'EmptyLatentImage', 'inputs': {'batch_size': 4, 'width': 64, 'height': 64}},
+            '2': {'class_type': 'KSampler', 'inputs': {'latent_image': ['1', 0], 'seed': 77}},
+            'out': {'class_type': 'CloudPartitionOutput', 'inputs': {'value': ['2', 0], 'boundary_key': 'output_0000'}},
+        },
+        'inputs': [],
+        'outputs': [{'key': 'output_0000', 'type': 'IMAGE'}],
+    }
+
+    res = c.run_comfyui_partition(
+        partition,
+        {},
+        provider='runpod',
+        routing_mode='cloud_fastest',
+        sharding_mode='auto_safe',
+        max_slots=4,
+        idle_ttl_seconds=300,
+        confirmation_callback=lambda r: {
+            'action': 'start_now',
+            'candidate_id': 'cand-1',
+            'plan_id': 'plan-k2',
+            'selected_slots': 2,
+            'idle_ttl_seconds': 300,
+        },
+    )
+
+    assert preflight_calls[0]['work_units'] == 4
+    assert preflight_calls[0]['batch_size'] == 4
+    assert preflight_calls[0]['max_slots'] == 4
+    assert preflight_calls[0]['routing_mode'] == 'cloud_fastest'
+    assert preflight_calls[0]['idle_ttl_seconds'] == 300
+    assert len(group_submissions) == 1
+    assert len(group_submissions[0]['chunks']) == 2
+    assert group_submissions[0]['selected_slots'] == 2
+    assert group_submissions[0]['idle_ttl_seconds'] == 300
+
+    out_imgs = unpack_execution_values(res['values']['output_0000'])
+    assert len(out_imgs) == 1
+    assert out_imgs[0].shape == (4, 4, 4, 3)
+    assert torch.all(out_imgs[0][:2] == 1.0)
+    assert torch.all(out_imgs[0][2:] == 2.0)
