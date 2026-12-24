@@ -508,10 +508,17 @@ class CloudOffloadClient:
 
     # -- Artifacts -------------------------------------------------------
 
-    def partition_artifact_exists(self, artifact_id: str) -> bool:
+    def partition_artifact_exists(
+        self, artifact_id: str, *, residency: str = "cloud"
+    ) -> bool:
         import requests
         self._refresh_base_url()
-        response = requests.head(self._url(f"/api/artifacts/{urllib.parse.quote(artifact_id)}"), headers=self._headers({}), timeout=30)
+        normalized_residency = "on-prem" if str(residency or "").strip().lower() == "on-prem" else "cloud"
+        response = requests.head(
+            self._url(f"/api/artifacts/{urllib.parse.quote(artifact_id)}"),
+            headers=self._headers({"X-Cloud-Offload-Residency": normalized_residency}),
+            timeout=30,
+        )
         if response.status_code in (404, 405):
             return False
         if not response.ok:
@@ -651,16 +658,24 @@ class CloudOffloadClient:
             raise CloudOffloadError(f"Cloud Offload artifact upload failed: {response.text}")
         return response.json()
 
-    def download_partition_artifact(self, artifact_id: str, path: str | Path) -> Path:
+    def download_partition_artifact(
+        self, artifact_id: str, path: str | Path, *, residency: str = "cloud"
+    ) -> Path:
         """Stream and verify a content-addressed bundle from the coordinator."""
         import requests
 
         self._refresh_base_url()
+        normalized_residency = "on-prem" if str(residency or "").strip().lower() == "on-prem" else "cloud"
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         response = requests.get(
             self._url(f"/api/artifacts/{urllib.parse.quote(artifact_id)}"),
-            headers=self._headers({"Accept": PARTITION_MEDIA_TYPE}),
+            headers=self._headers(
+                {
+                    "Accept": PARTITION_MEDIA_TYPE,
+                    "X-Cloud-Offload-Residency": normalized_residency,
+                }
+            ),
             stream=True,
             timeout=max(120, self.timeout),
         )
@@ -1194,7 +1209,10 @@ class CloudOffloadClient:
                     values = {}
                     for boundary_key, artifact_id in (result.get("output_artifacts") or {}).items():
                         path = root / f"result-{boundary_key}.part"
-                        self.download_partition_artifact(artifact_id, path)
+                        try:
+                            self.download_partition_artifact(artifact_id, path, residency=residency)
+                        except TypeError:
+                            self.download_partition_artifact(artifact_id, path)
                         values[boundary_key] = load_bundle(path)
                     return {**result, "values": values, "job_id": job_id}
                 if state in {"failed", "dead_letter"}:
