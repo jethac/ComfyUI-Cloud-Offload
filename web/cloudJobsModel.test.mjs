@@ -8,6 +8,7 @@ import {
   hasActiveJobs,
   jobView,
   mergeJobPage,
+  normalizeFleetNodes,
   pollDelay,
   sortJobs,
 } from "./cloudJobsModel.js"
@@ -130,4 +131,33 @@ test("polls each second while active and every five seconds while idle", () => {
   assert.equal(pollDelay([job({ terminal: true })]), cloudJobsIntervals.idle)
   assert.equal(formatBytes(1024 ** 3), "1.0 GiB")
   assert.equal(formatDuration(3605), "1 hr 0 min")
+})
+
+test("normalizes enrolled fleet nodes and degrades gracefully for older coordinators", () => {
+  const enrolled = normalizeFleetNodes({
+    nodes: [
+      {
+        node_id: "nucbox-strixhalo",
+        gpu_type: "Radeon 8060S",
+        arch: "gfx1151",
+        allocatable_vram_gb: 34.5,
+        status: "ready",
+        derp_degraded: false,
+      },
+    ],
+  })
+  assert.equal(enrolled.available, true)
+  assert.equal(enrolled.nodes.length, 1)
+  assert.equal(enrolled.nodes[0].name, "nucbox-strixhalo")
+  assert.equal(enrolled.nodes[0].hourly, "$0.00/hr")
+  assert.match(enrolled.nodes[0].subtitle, /Radeon 8060S · gfx1151 · 34\.5 GiB free · \$0\.00\/hr/)
+
+  assert.deepEqual(normalizeFleetNodes({ available: false, nodes: [] }), {
+    available: false,
+    nodes: [],
+  })
+  assert.deepEqual(normalizeFleetNodes(null), {
+    available: false,
+    nodes: [],
+  })
 })

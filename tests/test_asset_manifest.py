@@ -393,3 +393,25 @@ def test_parse_huggingface_url_pins_repo_revision_and_path():
     assert asset_manifest.parse_huggingface_url(
         "https://huggingface.co/Comfy-Org/MoGe/resolve/main/geometry/moge.safetensors"
     ) == ("Comfy-Org/MoGe", "main", "geometry/moge.safetensors")
+
+
+def test_local_cas_entry_returns_stat_and_resolved_path(tmp_path, monkeypatch):
+    model = tmp_path / "checkpoints" / "big.safetensors"
+    model.parent.mkdir()
+    model.write_bytes(b"weights-bytes")
+    folders = SimpleNamespace(
+        get_full_path=lambda category, name: str(model) if category == "checkpoints" and name == "big.safetensors" else None,
+        get_user_directory=lambda: str(tmp_path / "user"),
+    )
+    monkeypatch.setitem(sys.modules, "folder_paths", folders)
+
+    entry = asset_manifest.local_cas_entry("checkpoints", "big.safetensors", sha256="f" * 64)
+    assert entry is not None
+    assert entry["sha256"] == "f" * 64
+    assert entry["local_path"] == str(model.resolve())
+    assert entry["size"] == len(b"weights-bytes")
+    assert isinstance(entry["mtime_ns"], int) and entry["mtime_ns"] > 0
+
+    computed = asset_manifest.local_cas_entry("checkpoints", "big.safetensors")
+    assert computed is not None
+    assert computed["sha256"] == hashlib.sha256(b"weights-bytes").hexdigest()

@@ -183,4 +183,43 @@ export function jobView(job = {}) {
   }
 }
 
+export function fleetNodeView(item = {}) {
+  const vram = number(item.allocatable_vram_gb ?? item.vram_gb ?? item.gpu_ram_gb)
+  const gpu = String(item.gpu_type || item.gpu_name || item.gpu || "GPU")
+  const arch = item.arch ? String(item.arch) : null
+  const status = String(item.status || item.state || "online")
+  const derpDegraded = Boolean(item.derp_degraded || item.tailscale_derp_degraded)
+  const vramText = vram !== null ? `${vram.toFixed(1)} GiB free` : null
+  const parts = [gpu, arch, vramText, "$0.00/hr", derpDegraded ? "DERP relay" : null].filter(Boolean)
+  return {
+    id: String(item.node_id || item.id || item.hostname || item.name || ""),
+    name: String(item.name || item.hostname || item.node_id || item.id || "Fleet node"),
+    gpu,
+    arch,
+    vramGb: vram,
+    status,
+    derpDegraded,
+    hourly: "$0.00/hr",
+    subtitle: parts.join(" · "),
+  }
+}
+
+export function normalizeFleetNodes(payload) {
+  if (!payload || typeof payload !== "object" || payload.available === false) {
+    return { available: false, nodes: [] }
+  }
+  const raw = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload.nodes)
+      ? payload.nodes
+      : Array.isArray(payload.fleet_nodes)
+        ? payload.fleet_nodes
+        : null
+  if (!raw) return { available: false, nodes: [] }
+  return {
+    available: true,
+    nodes: raw.filter((item) => item && typeof item === "object").map(fleetNodeView),
+  }
+}
+
 export const cloudJobsIntervals = { active: ACTIVE_POLL_MS, idle: IDLE_POLL_MS }

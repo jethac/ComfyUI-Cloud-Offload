@@ -408,3 +408,31 @@ def resolve_local_asset(category: str, filename: str) -> Path | None:
         return path if path.is_file() else None
     path = folder_paths.get_full_path(category, filename)
     return Path(path) if path else None
+
+
+def local_cas_entry(
+    category: str,
+    filename: str,
+    sha256: str | None = None,
+    cache: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Return ``(sha256, local_path, size, mtime_ns)`` for a resolved local model file."""
+    path = resolve_local_asset(category, filename)
+    if path is None:
+        return None
+    resolved = Path(path).resolve()
+    if not resolved.is_file():
+        return None
+    stat = resolved.stat()
+    if sha256 is None:
+        digest_cache = cache if cache is not None else load_digest_cache()
+        snapshot = dict(digest_cache)
+        sha256 = digest_file(resolved, digest_cache)
+        if cache is None and digest_cache != snapshot:
+            save_digest_cache(digest_cache)
+    return {
+        "sha256": str(sha256),
+        "local_path": str(resolved),
+        "size": int(stat.st_size),
+        "mtime_ns": int(stat.st_mtime_ns),
+    }

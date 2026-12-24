@@ -1,6 +1,7 @@
 import { app } from "/scripts/app.js"
 import { api } from "/scripts/api.js"
 import { compilePartitions, expandPartitionMembers } from "./partitionCompiler.js"
+import { fetchOnPremPatternsWith, fetchPartitionRequirementsWith } from "./onPremPolicy.js"
 import { formatBalance } from "./providerBalance.js"
 import { partitionProgressStatus } from "./progressFeedback.js"
 import { handleRentalConfirmation } from "./rentalConfirmation.js"
@@ -16,6 +17,7 @@ import {
 const COMMAND_MARK = "CloudOffload.MarkSelection"
 const COMMAND_UNMARK = "CloudOffload.UnmarkSelection"
 const COMMAND_CONFIGURE = "CloudOffload.ConfigureSelection"
+const COMMAND_FLEET = "CloudOffload.RouteToFleet"
 const FLAG = "cloud_offload_partition"
 const PROP_ON_PREM = "cloud_offload.on_prem"
 const PROFILE = "comfyui-partition-v1"
@@ -57,6 +59,7 @@ function partitionSettings() {
     enabled: true,
     partition_id: uuid(),
     provider: settingValue(SETTING_PROVIDER, "auto"),
+    routing_mode: "auto",
     profile: PROFILE,
     gpu_type: settingValue(SETTING_GPU_TYPE, "any"),
     min_gpu_ram_gb: Number(settingValue(SETTING_MIN_VRAM, 16)),
@@ -65,133 +68,34 @@ function partitionSettings() {
   }
 }
 
-// On-prem asset patterns are coordinator policy, fetched through the config
-// proxy at queue time with a short cache. The fetch itself fails open — no
-// patterns retrievable means no blocking — because a residency check must not
-// brick queueing; the coordinator still refuses on-prem jobs at cloud
-// backends, so the guarantee does not rest on this fetch.
-const ON_PREM_PATTERN_CACHE_MS = 30 * 1000
-let onPremPatternCache = null
-
-async function fetchOnPremPatterns() {
-  const now = Date.now()
-  if (onPremPatternCache && now - onPremPatternCache.at < ON_PREM_PATTERN_CACHE_MS) {
-    return onPremPatternCache.patterns
+function providerLabel(provider, routingMode = "auto") {
+  const normalized = String(provider || "auto").trim().toLowerCase()
+  if (normalized === "fleet") return "On-Prem Fleet"
+  if (normalized === "auto") {
+    return routingMode === "on_prem_only" ? "Auto (On-Prem Only)" : "Auto"
   }
-  try {
-    const response = await api.fetchApi("/cloud_offload/config")
-    if (!response.ok) throw new Error(`config ${response.status}`)
-    const payload = await response.json()
-    const cloud = payload.cloud || payload
-    const patterns = (Array.isArray(cloud.on_prem_assets) ? cloud.on_prem_assets : [])
-      .map((pattern) => String(pattern).trim())
-      .filter(Boolean)
-    onPremPatternCache = { at: now, patterns }
-    return patterns
-  } catch (error) {
-    console.warn(
-      "Cloud Offload: on-prem asset patterns unavailable; queueing without residency blocking",
-      error
-    )
-    return []
-  }
+  return provider
 }
 
-// What a box needs from the runner — the model files it references and the node
-// packs its node types come from — is known to this ComfyUI and to nothing else:
-// only the server process can map a widget string to a model file, hash it, and
-// say which pack defines a class_type. One POST answers both, so a box costs a
-// single round trip at queue time. Cached briefly and keyed by the box's own
-// nodes, because a compile pass that changed nothing must not rehash the same
-// weights.
-//
-// This fetch fails open like the on-prem one — an unreachable route logs and
-// queues without requirements — but for a different reason. The *contents* of a
-// report we did receive fail closed: an unknown asset or an unattributable node
-// type blocks in the compiler. Failing open here is safe only because a
-// report-less job stamps nothing, and the coordinator treats such a job exactly
-// as it did before these features existed: the runner gets its worker profile's
-// static `weights` and `custom_nodes` and nothing else. Bricking every queue
-// when the route is missing (an older node pack, a mid-upgrade reload) would be
-// a worse trade than that fallback.
-const REQUIREMENTS_CACHE_MS = 30 * 1000
 const requirementsCache = new Map()
 
-// Keyed by class_type as well as inputs: swapping a node for another type with
-// the same widget values changes which pack the box needs, even when it changes
-// no filename.
-function requirementsKey(prompt, partition) {
-  return JSON.stringify([
-    partition.partition_id,
-    partition.members.map((nodeId) => {
-      const node = prompt[String(nodeId)]
-      return node ? [node.class_type ?? null, node.inputs ?? null] : null
-    }),
-  ])
+async function fetchOnPremPatterns() {
+  return await fetchOnPremPatternsWith(api.fetchApi.bind(api))
 }
 
-// Absent node_packs is not an empty node_packs: an older node pack server, or
-// one whose detection failed, must leave the box unstamped rather than assert
-// that it needs nothing.
-function readNodePacks(payload) {
-  const reported = payload.node_packs
-  if (!reported || typeof reported !== "object") return null
-  return {
-    packs: Array.isArray(reported.packs) ? reported.packs : [],
-    unknown: Array.isArray(reported.unknown) ? reported.unknown : [],
-  }
-}
-
-async function fetchPartitionRequirements(prompt, partitions, modelSources) {
-  const assetManifest = {}
-  const nodePacks = {}
-  const now = Date.now()
-  for (const [key, entry] of requirementsCache) {
-    if (now - entry.at >= REQUIREMENTS_CACHE_MS) requirementsCache.delete(key)
-  }
-  for (const partition of partitions) {
-    const key = requirementsKey(prompt, partition)
-    let entry = requirementsCache.get(key)
-    if (!entry) {
-      try {
-        const response = await api.fetchApi("/cloud_offload/assets", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            prompt,
-            member_ids: partition.members.map(String),
-            model_sources: modelSources,
-          }),
-        })
-        if (!response.ok) throw new Error(`assets ${response.status}`)
-        const payload = await response.json()
-        entry = {
-          at: now,
-          manifest: {
-            assets: Array.isArray(payload.assets) ? payload.assets : [],
-            unknown: Array.isArray(payload.unknown) ? payload.unknown : [],
-          },
-          packs: readNodePacks(payload),
-        }
-        requirementsCache.set(key, entry)
-      } catch (error) {
-        console.warn(
-          "Cloud Offload: partition requirements unavailable; queueing without " +
-          "declared assets or node packs",
-          error
-        )
-        continue
-      }
-    }
-    assetManifest[partition.partition_id] = entry.manifest
-    if (entry.packs) nodePacks[partition.partition_id] = entry.packs
-  }
-  return { assetManifest, nodePacks }
+async function fetchPartitionRequirements(prompt, partitions, workflow) {
+  return await fetchPartitionRequirementsWith(
+    api.fetchApi.bind(api),
+    prompt,
+    partitions,
+    workflow,
+    requirementsCache,
+  )
 }
 
 // Providers are discovered from the coordinator so plugin-registered connectors
-// appear without shipping a new node pack. The dialog stays usable if the
-// coordinator is unreachable: "Auto" is always present.
+// appear without shipping a new node pack. "Auto" and "On-Prem Fleet" remain
+// selectable even if the coordinator is older or unreachable.
 async function fetchProviders() {
   const response = await api.fetchApi("/cloud_offload/providers")
   if (!response.ok) throw new Error(`providers ${response.status}`)
@@ -201,16 +105,28 @@ async function fetchProviders() {
 function populateProviders(select, hint, selected) {
   fetchProviders().then((payload) => {
     const providers = payload?.providers || []
-    if (!providers.length) return
     const previous = selected || select.value || "auto"
     select.innerHTML = '<option value="auto">Auto</option>'
+    let hasFleet = false
     for (const entry of providers) {
       const option = document.createElement("option")
       option.value = entry.provider
-      const balance = formatBalance(entry.balance)
-      option.textContent = `${entry.display_name || entry.provider}${entry.configured ? balance : " (needs credentials)"}`
-      option.disabled = !entry.configured
+      if (entry.provider === "fleet") {
+        hasFleet = true
+        option.textContent = entry.display_name || "On-Prem Fleet"
+        option.disabled = entry.configured === false
+      } else {
+        const balance = formatBalance(entry.balance)
+        option.textContent = `${entry.display_name || entry.provider}${entry.configured ? balance : " (needs credentials)"}`
+        option.disabled = !entry.configured
+      }
       select.appendChild(option)
+    }
+    if (!hasFleet) {
+      const fleetOption = document.createElement("option")
+      fleetOption.value = "fleet"
+      fleetOption.textContent = "On-Prem Fleet"
+      select.insertBefore(fleetOption, select.children[1] || null)
     }
     select.value = [...select.options].some((option) => option.value === previous) ? previous : "auto"
     if (hint) {
@@ -218,7 +134,7 @@ function populateProviders(select, hint, selected) {
       hint.textContent = `Auto uses the coordinator's ${policy}; default is ${payload.default_provider || "runpod"}`
     }
   }).catch(() => {
-    if (hint) hint.textContent = "Coordinator unreachable — only Auto is available"
+    if (hint) hint.textContent = "Coordinator unreachable — Auto and On-Prem Fleet are available"
   })
 }
 
@@ -232,8 +148,14 @@ function configureGroup(group = selectedCloudGroups()[0]) {
   form.innerHTML = `
     <h2 style="margin:0 0 16px;font-size:18px">Cloud Offload box</h2>
     <label style="display:grid;gap:6px;margin:10px 0">Provider
-      <select name="provider"><option value="auto">Auto</option></select>
+      <select name="provider"><option value="auto">Auto</option><option value="fleet">On-Prem Fleet</option></select>
       <span name="provider_hint" style="opacity:.65"></span>
+    </label>
+    <label style="display:grid;gap:6px;margin:10px 0">Routing mode
+      <select name="routing_mode">
+        <option value="auto">Auto (policy decides)</option>
+        <option value="on_prem_only">On-Prem Only (never send to cloud)</option>
+      </select>
     </label>
     <label style="display:grid;gap:6px;margin:10px 0">GPU type <span style="opacity:.65">“any” chooses the cheapest compatible GPU</span>
       <input name="gpu_type" type="text" placeholder="any or RTX 4090" />
@@ -252,6 +174,7 @@ function configureGroup(group = selectedCloudGroups()[0]) {
   const controls = form.elements
   populateProviders(controls.provider, form.querySelector('[name="provider_hint"]'), settings.provider)
   controls.provider.value = settings.provider || "auto"
+  controls.routing_mode.value = settings.routing_mode || "auto"
   controls.gpu_type.value = settings.gpu_type || "any"
   controls.min_gpu_ram_gb.value = Number(settings.min_gpu_ram_gb || 16)
   controls.timeout_minutes.value = Math.max(1, Math.round(Number(settings.timeout_seconds || 3600) / 60))
@@ -264,11 +187,12 @@ function configureGroup(group = selectedCloudGroups()[0]) {
   form.addEventListener("submit", (event) => {
     event.preventDefault()
     settings.provider = controls.provider.value
+    settings.routing_mode = controls.routing_mode.value || "auto"
     settings.gpu_type = controls.gpu_type.value.trim() || "any"
     settings.min_gpu_ram_gb = Math.max(1, Math.min(256, Number(controls.min_gpu_ram_gb.value || 16)))
     settings.timeout_seconds = Math.max(60, Math.min(86400, Number(controls.timeout_minutes.value || 60) * 60))
     settings.keep_warm = controls.keep_warm.checked
-    settings.base_title = `☁ Cloud Offload · ${settings.provider === "auto" ? "Auto" : settings.provider}`
+    settings.base_title = `☁ Cloud Offload · ${providerLabel(settings.provider, settings.routing_mode)}`
     group.title = settings.base_title
     group.color = COLOR
     app.canvas?.setDirty?.(true, true)
@@ -378,16 +302,30 @@ function handlePartitionEvent(message) {
   app.canvas?.setDirty?.(true, true)
 }
 
+function routeSelectionToFleet(groups = selectedCloudGroups()) {
+  if (!groups.length) throw new Error("Select a Cloud Offload box to route to On-Prem Fleet")
+  for (const group of groups) {
+    const settings = group.flags?.[FLAG]
+    if (!settings) continue
+    settings.provider = "fleet"
+    settings.base_title = `☁ Cloud Offload · ${providerLabel("fleet", settings.routing_mode)}`
+    group.title = settings.base_title
+    group.color = COLOR
+  }
+  app.canvas?.setDirty?.(true, true)
+}
+
 function markSelection() {
   const canvas = app.canvas
   const nodes = selectedNodes()
   if (!canvas?.graph || nodes.length === 0) throw new Error("Select at least one node to offload")
-  const group = new LiteGraph.LGraphGroup("☁ Cloud Offload · Auto")
+  const settings = partitionSettings()
+  const group = new LiteGraph.LGraphGroup(`☁ Cloud Offload · ${providerLabel(settings.provider, settings.routing_mode)}`)
   const padding = 44
   group.resizeTo(new Set(nodes), padding)
   group.color = COLOR
   group.flags ||= {}
-  group.flags[FLAG] = partitionSettings()
+  group.flags[FLAG] = settings
   canvas.graph.add(group)
   group.recomputeInsideNodes()
   canvas.select(group)
@@ -464,27 +402,6 @@ function collectOnPremNodes(graph) {
   return marks
 }
 
-function collectModelSources(workflow) {
-  const sources = []
-  const seen = new Set()
-  const nodeLists = [
-    workflow?.nodes,
-    ...(workflow?.definitions?.subgraphs || []).map((definition) => definition?.nodes),
-  ]
-  for (const nodes of nodeLists) {
-    for (const node of nodes || []) {
-      for (const source of node?.properties?.models || []) {
-        if (!source?.name || !source?.url || !source?.directory) continue
-        const key = `${source.directory}\n${source.name}\n${source.url}`
-        if (seen.has(key)) continue
-        seen.add(key)
-        sources.push({ name: source.name, url: source.url, directory: source.directory })
-      }
-    }
-  }
-  return sources
-}
-
 function collectPartitions(graph, prompt) {
   const partitions = []
   for (const group of graph?._groups || graph?.groups || []) {
@@ -533,11 +450,33 @@ app.registerExtension({
       icon: "pi pi-cog",
       function: () => configureGroup(),
     },
+    {
+      id: COMMAND_FLEET,
+      label: "Route box to On-Prem Fleet",
+      icon: "pi pi-server",
+      function: () => routeSelectionToFleet(),
+    },
   ],
   getSelectionToolboxCommands() {
-    if (selectedCloudGroups().length) return [COMMAND_CONFIGURE, COMMAND_UNMARK]
+    if (selectedCloudGroups().length) return [COMMAND_CONFIGURE, COMMAND_FLEET, COMMAND_UNMARK]
     if (selectedNodes().length) return [COMMAND_MARK]
     return []
+  },
+  getCanvasMenuItems() {
+    const groups = selectedCloudGroups()
+    if (!groups.length) return []
+    return [
+      {
+        content: "Cloud Offload box",
+        submenu: {
+          options: [
+            { content: "Configure Cloud Offload box", callback: () => configureGroup(groups[0]) },
+            { content: "Route to On-Prem Fleet", callback: () => routeSelectionToFleet(groups) },
+            { content: "Remove Cloud Offload box", callback: () => unmarkSelection() },
+          ],
+        },
+      },
+    ]
   },
   getNodeMenuItems(node) {
     return [onPremMenuItem(node)]
@@ -557,13 +496,14 @@ app.registerExtension({
       const graph = args[0] || app.graph
       const partitions = collectPartitions(graph, result.output)
       if (!partitions.length) return result
+      const onPremPatterns = await fetchOnPremPatterns()
       const requirements = await fetchPartitionRequirements(
         result.output,
         partitions,
-        collectModelSources(result.workflow),
+        result.workflow,
       )
       const compiled = compilePartitions(result.output, partitions, {
-        onPremPatterns: await fetchOnPremPatterns(),
+        onPremPatterns,
         onPremNodes: collectOnPremNodes(graph),
         assetManifest: requirements.assetManifest,
         nodePacks: requirements.nodePacks,

@@ -1,21 +1,25 @@
 import { app } from "/scripts/app.js"
 import { api } from "/scripts/api.js"
 import {
+  fleetNodeView,
   formatBytes,
   formatDuration,
   hasActiveJobs,
   jobView,
   mergeJobPage,
+  normalizeFleetNodes,
   pollDelay,
 } from "./cloudJobsModel.js"
 
 const JOBS_ROUTE = "/cloud_offload/jobs"
+const FLEET_NODES_ROUTE = "/cloud_offload/fleet/nodes"
 const PANEL_ID = "cloud-offload-jobs-panel"
 const BUTTON_ID = "cloud-offload-jobs-button"
 const OPEN_KEY = "cloud-offload.jobs.open"
 
 const state = {
   jobs: [],
+  fleet: { available: false, nodes: [] },
   loaded: false,
   error: null,
   timer: null,
@@ -207,9 +211,49 @@ function jobCard(raw) {
   return card
 }
 
+function renderFleet(drawer) {
+  const container = drawer.querySelector("[data-fleet]")
+  if (!container) return
+  const key = JSON.stringify(state.fleet)
+  if (container.dataset.renderKey === key) return
+  container.dataset.renderKey = key
+  if (!state.fleet.available) {
+    container.hidden = true
+    container.replaceChildren()
+    return
+  }
+  container.hidden = false
+  container.replaceChildren()
+  const count = state.fleet.nodes.length
+  const head = node(
+    "div",
+    "coj-fleet-head",
+    `On-Prem Fleet · ${count} node${count === 1 ? "" : "s"}`,
+  )
+  container.append(head)
+  if (!count) {
+    container.append(node("div", "coj-fleet-empty", "No fleet nodes enrolled"))
+    return
+  }
+  const list = node("ul", "coj-fleet-list")
+  for (const item of state.fleet.nodes) {
+    const view = item.subtitle ? item : fleetNodeView(item)
+    const row = node("li", "coj-fleet-node")
+    const top = node("div", "coj-fleet-top")
+    top.append(
+      node("strong", "coj-fleet-name", view.name),
+      node("span", `coj-fleet-status coj-fleet-${view.status}`, view.status),
+    )
+    row.append(top, node("div", "coj-fleet-meta", view.subtitle))
+    list.append(row)
+  }
+  container.append(list)
+}
+
 function renderJobs(force = false) {
   const drawer = panel()
   if (!drawer) return
+  renderFleet(drawer)
   const list = drawer.querySelector("[data-jobs]")
   const status = drawer.querySelector("[data-status]")
   const count = document.getElementById(BUTTON_ID)?.querySelector("[data-count]")
@@ -241,11 +285,30 @@ function scheduleRefresh() {
   state.timer = globalThis.setTimeout(() => void refreshJobs(), pollDelay(state.jobs))
 }
 
+async function refreshFleetNodes() {
+  try {
+    // Proxies GET /api/fleet/nodes on the coordinator; degrades silently when
+    // talking to an older coordinator that does not expose fleet routes yet.
+    const response = await api.fetchApi(FLEET_NODES_ROUTE)
+    if (!response.ok) {
+      state.fleet = { available: false, nodes: [] }
+      return
+    }
+    const payload = await response.json()
+    state.fleet = normalizeFleetNodes(payload)
+  } catch {
+    state.fleet = { available: false, nodes: [] }
+  }
+}
+
 export async function refreshJobs(options = {}) {
   if (state.inFlight && !options.immediate) return
   state.inFlight = true
   try {
-    const response = await api.fetchApi(`${JOBS_ROUTE}?limit=20`)
+    const [response] = await Promise.all([
+      api.fetchApi(`${JOBS_ROUTE}?limit=20`),
+      refreshFleetNodes(),
+    ])
     if (!response.ok) throw new Error("Cloud Offload coordinator is not available")
     const payload = await response.json()
     state.jobs = mergeJobPage(state.jobs, payload)
@@ -272,6 +335,18 @@ function mountCloudJobs() {
     #${PANEL_ID} .coj-close{border:0;background:transparent;color:#cdd1da;font-size:22px;cursor:pointer}
     #${PANEL_ID} .coj-status{padding:9px 16px;color:#aeb5c3;border-bottom:1px solid #2b2f39}
     #${PANEL_ID} .coj-status[data-error="true"]{color:#f39aa2}
+    #${PANEL_ID} .coj-fleet{padding:10px 16px;border-bottom:1px solid #2b2f39;background:#1b1f27;display:grid;gap:6px}
+    #${PANEL_ID} .coj-fleet[hidden]{display:none}
+    #${PANEL_ID} .coj-fleet-head{font-size:12px;font-weight:600;color:#cfd6e4;text-transform:uppercase;letter-spacing:.04em}
+    #${PANEL_ID} .coj-fleet-empty{font-size:12px;color:#8e96a8}
+    #${PANEL_ID} .coj-fleet-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+    #${PANEL_ID} .coj-fleet-node{padding:7px 9px;border:1px solid #323949;border-radius:6px;background:#222733;display:grid;gap:2px}
+    #${PANEL_ID} .coj-fleet-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+    #${PANEL_ID} .coj-fleet-name{color:#eef2fb}
+    #${PANEL_ID} .coj-fleet-status{font-size:11px;padding:1px 6px;border-radius:999px;background:#2b3648;color:#b8d4ff;text-transform:lowercase}
+    #${PANEL_ID} .coj-fleet-status.coj-fleet-ready,#${PANEL_ID} .coj-fleet-status.coj-fleet-idle,#${PANEL_ID} .coj-fleet-status.coj-fleet-online{background:#1f3b2c;color:#7ee2a8}
+    #${PANEL_ID} .coj-fleet-status.coj-fleet-busy,#${PANEL_ID} .coj-fleet-status.coj-fleet-leased{background:#3d3018;color:#f2c46d}
+    #${PANEL_ID} .coj-fleet-meta{font-size:12px;color:#9aa3b5}
     #${PANEL_ID} .coj-list{overflow:auto;padding:10px;display:grid;gap:9px}
     #${PANEL_ID} .coj-card{border:1px solid #393e49;border-radius:8px;background:#20232a;overflow:hidden}
     #${PANEL_ID} .coj-card[data-open="true"]{border-color:#58647c}
@@ -321,9 +396,12 @@ function mountCloudJobs() {
   head.append(close)
   const status = node("div", "coj-status", "Loading jobs…")
   status.dataset.status = ""
+  const fleet = node("section", "coj-fleet")
+  fleet.dataset.fleet = ""
+  fleet.hidden = true
   const list = node("div", "coj-list")
   list.dataset.jobs = ""
-  drawer.append(head, status, list)
+  drawer.append(head, status, fleet, list)
 
   const button = node("button", "", "Cloud Jobs")
   button.id = BUTTON_ID

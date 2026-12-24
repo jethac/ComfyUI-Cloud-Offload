@@ -138,13 +138,21 @@ export async function fetchProviderSpecs() {
 
 // Provider options are discovered at load time so plugin-registered connectors
 // appear in the settings dropdown without shipping a new node pack.
-let providerOptions = [{ text: "Auto (coordinator decides)", value: "auto" }]
+let providerOptions = [
+  { text: "Auto (coordinator decides)", value: "auto" },
+  { text: "On-Prem Fleet ($0.00/hr)", value: "fleet" },
+]
 try {
   const payload = await fetchProviders()
+  const discovered = payload.providers || []
+  const hasFleet = discovered.some((entry) => entry.provider === "fleet")
   providerOptions = [
     { text: "Auto (coordinator decides)", value: "auto" },
-    ...(payload.providers || []).map((entry) => ({
-      text: `${entry.display_name || entry.provider}${entry.configured ? "" : " — needs credentials"}`,
+    ...(hasFleet ? [] : [{ text: "On-Prem Fleet ($0.00/hr)", value: "fleet" }]),
+    ...discovered.map((entry) => ({
+      text: entry.provider === "fleet"
+        ? (entry.display_name || "On-Prem Fleet")
+        : `${entry.display_name || entry.provider}${entry.configured ? "" : " — needs credentials"}`,
       value: entry.provider,
     })),
   ]

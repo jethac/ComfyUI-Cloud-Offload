@@ -219,37 +219,140 @@ function taintRootFor(prompt, taintedRoots, nodeId) {
   return null
 }
 
-// A partition is cloud-eligible only if no tainted asset is referenced inside
-// it and no tainted value crosses into it; propagation covers both, because a
-// member fed by a tainted upstream is itself downstream-tainted. Returns
-// whether the partition is tainted; for a cloud-class backend that is a
-// blocking error raised before anything is uploaded or provisioned.
-function checkResidency(prompt, members, onPremPatterns, onPremNodes, residencyClass) {
-  const taintedRoots = mergeNodeMarks(prompt, findTaintedNodes(prompt, onPremPatterns), onPremNodes)
-  if (!taintedRoots.size) return false
-  const taintedNodes = propagateTaint(prompt, taintedRoots)
-  const taintedMember = [...members].find((memberId) => taintedNodes.has(memberId))
-  if (taintedMember === undefined) return false
-  if (residencyClass !== "on-prem") {
-    const rootId = taintRootFor(prompt, taintedRoots, taintedMember)
-    const { asset, source } = taintedRoots.get(rootId)
-    const title = prompt[rootId]?._meta?.title
-    const where = `node ${rootId}${title ? ` "${title}"` : ""}`
-    // A mark the user put on a node is cleared by the user, not by editing
-    // policy, so the two restrictions ask for different things to be done.
-    if (source === "node") {
+// Compute whole-DAG taint once across the unmutated prompt before any box is
+// compiled into gateway/extract proxies, so `derived` taint propagates
+// downstream across multiple boxes (e.g. Box 1 -> local node -> Box 2).
+export function analyzeDagTaint(prompt, onPremPatterns = [], onPremNodes = null) {
+  const taintedRoots = mergeNodeMarks(
+    prompt,
+    findTaintedNodes(prompt, onPremPatterns),
+    onPremNodes,
+  )
+  const taintedNodes = taintedRoots.size ? propagateTaint(prompt, taintedRoots) : new Set()
+  return { prompt, taintedRoots, taintedNodes }
+}
+
+// Scope workflow.nodes / subgraph model source metadata strictly to a single
+// partition's members so unrelated nodes outside the box never leak into its
+// asset manifest request.
+export function collectModelSources(workflow, partition = null) {
+  const memberSet = partition?.members ? new Set(partition.members.map(String)) : null
+  if (memberSet && memberSet.size === 0) return []
+  const sources = []
+  const seen = new Set()
+  const addNodeSources = (node) => {
+    for (const source of node?.properties?.models || []) {
+      if (!source?.name || !source?.url || !source?.directory) continue
+      const key = `${source.directory}\n${source.name}\n${source.url}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      sources.push({ name: source.name, url: source.url, directory: source.directory })
+    }
+  }
+  const subgraphsById = new Map(
+    (workflow?.definitions?.subgraphs || [])
+      .filter((def) => def && def.id !== undefined)
+      .map((def) => [String(def.id), def]),
+  )
+  for (const node of workflow?.nodes || []) {
+    const nodeId = String(node?.id ?? "")
+    if (!memberSet || memberSet.has(nodeId)) {
+      addNodeSources(node)
+    }
+    if (memberSet && nodeId) {
+      const prefix = `${nodeId}:`
+      if ([...memberSet].some((id) => id.startsWith(prefix))) {
+        const def = subgraphsById.get(String(node?.type ?? ""))
+        for (const inner of def?.nodes || []) {
+          const innerId = `${nodeId}:${inner.id}`
+          if (memberSet.has(innerId) || memberSet.has(String(inner.id))) {
+            addNodeSources(inner)
+          }
+        }
+      }
+    }
+  }
+  for (const def of workflow?.definitions?.subgraphs || []) {
+    for (const inner of def?.nodes || []) {
+      if (!memberSet || memberSet.has(String(inner?.id ?? ""))) {
+        addNodeSources(inner)
+      }
+    }
+  }
+  return sources
+}
+
+function resolvePartitionRouting(partition, taintedInfo, residencyClass) {
+  const rawProvider = String(partition.provider || "auto").trim() || "auto"
+  const normalizedProvider = rawProvider.toLowerCase()
+  const routingMode = String(partition.routing_mode || "").trim().toLowerCase()
+  const isFleet = normalizedProvider === "fleet"
+  const isAuto = normalizedProvider === "auto"
+  const isExplicitCloud = !isAuto && !isFleet
+  const onPremOnlyMode = routingMode === "on_prem_only"
+  const requiresOnPrem = taintedInfo.tainted || onPremOnlyMode
+
+  if (!requiresOnPrem) {
+    return {
+      residency: null,
+      provider: rawProvider,
+    }
+  }
+
+  if (isExplicitCloud && residencyClass !== "on-prem") {
+    if (taintedInfo.tainted) {
+      const { rootId, asset, source } = taintedInfo
+      const title = taintSourceTitle(taintedInfo.prompt, rootId)
+      const where = `node ${rootId}${title ? ` "${title}"` : ""}`
+      if (source === "node") {
+        throw new Error(
+          `Partition uses "${asset}", which is marked on-prem only on ${where}. ` +
+          `Choose an on-prem backend for this partition, or clear the mark. ` +
+          `On-prem data cannot be sent to cloud provider "${rawProvider}" — switch to On-Prem Fleet or auto.`
+        )
+      }
       throw new Error(
-        `Partition uses "${asset}", which is marked on-prem only on ${where}. ` +
-        `Choose an on-prem backend for this partition, or clear the mark.`
+        `Partition uses "${asset}", which is tagged on-prem only ` +
+        `(introduced by ${where}). ` +
+        `Choose an on-prem backend for this partition, or remove the asset. ` +
+        `On-prem data cannot be sent to cloud provider "${rawProvider}" — switch to On-Prem Fleet or auto.`
       )
     }
     throw new Error(
-      `Partition uses "${asset}", which is tagged on-prem only ` +
-      `(introduced by ${where}). ` +
-      `Choose an on-prem backend for this partition, or remove the asset.`
+      `Partition has routing_mode "on_prem_only" and cannot be sent to cloud provider "${rawProvider}". ` +
+      `Switch to On-Prem Fleet or auto.`
     )
   }
-  return true
+
+  return {
+    residency: "on-prem",
+    provider: isAuto || isFleet ? "fleet" : rawProvider,
+  }
+}
+
+function taintSourceTitle(prompt, rootId) {
+  return prompt?.[rootId]?._meta?.title
+}
+
+// A partition is cloud-eligible only if no tainted asset is referenced inside
+// it and no tainted value crosses into it; propagation covers both, because a
+// member fed by a tainted upstream is itself downstream-tainted. Returns
+// taint metadata so the compiler can either route on-prem ("fleet") or block
+// explicit cloud targets before anything is uploaded or provisioned.
+function checkResidency(prompt, members, onPremPatterns, onPremNodes, dagTaint = null) {
+  const analysis = dagTaint || analyzeDagTaint(prompt, onPremPatterns, onPremNodes)
+  if (!analysis.taintedRoots.size) return { tainted: false }
+  const taintedMember = [...members].find((memberId) => analysis.taintedNodes.has(memberId))
+  if (taintedMember === undefined) return { tainted: false }
+  const rootId = taintRootFor(analysis.prompt, analysis.taintedRoots, taintedMember)
+  const root = analysis.taintedRoots.get(rootId) || {}
+  return {
+    tainted: true,
+    rootId,
+    asset: root.asset,
+    source: root.source,
+    prompt: analysis.prompt,
+  }
 }
 
 // The declared asset manifest is server-side truth: this file runs in the
@@ -310,6 +413,7 @@ export function compilePartition(prompt, partition, options = {}) {
     residencyClass = "cloud",
     assetManifest = null,
     nodePacks = null,
+    dagTaint = null,
   } = options
   const local = clone(prompt)
   const members = new Set(partition.members.map(String))
@@ -334,7 +438,9 @@ export function compilePartition(prompt, partition, options = {}) {
   // Residency, assets and node packs are checked before boundary bridging: a
   // partition blocked for on-prem-only assets, or for a model or node type this
   // ComfyUI cannot identify, must fail on that, not on an incidental type error.
-  const tainted = checkResidency(local, members, onPremPatterns, onPremNodes, residencyClass)
+  const taintedInfo = checkResidency(local, members, onPremPatterns, onPremNodes, dagTaint)
+  const routing = resolvePartitionRouting(partition, taintedInfo, residencyClass)
+  gatewayInputs.provider = routing.provider
   const assets = partitionAssets(partition, assetManifest)
   const requiredPacks = partitionNodePacks(partition, nodePacks)
 
@@ -397,9 +503,10 @@ export function compilePartition(prompt, partition, options = {}) {
   const remoteSpec = {
     schema: "comfy.partition.job.v1",
     partition_id: partition.partition_id,
-    // Only stamped when tainted: the coordinator refuses "on-prem" jobs at
-    // cloud backends, so the field is the compiled form of the taint analysis.
-    ...(tainted ? { residency: "on-prem" } : {}),
+    // Stamped when tainted or explicitly on_prem_only: the coordinator refuses
+    // "on-prem" jobs at cloud backends, so the field is the compiled form of
+    // the residency analysis.
+    ...(routing.residency ? { residency: routing.residency } : {}),
     // Omitted when the box references no model files, and when no manifest was
     // available: the coordinator's behaviour for a manifest-less job is exactly
     // what it was before declared assets existed.
@@ -439,6 +546,9 @@ export function compilePartition(prompt, partition, options = {}) {
 }
 
 export function compilePartitions(prompt, partitions, options = {}) {
+  const dagTaint =
+    options.dagTaint ||
+    analyzeDagTaint(prompt, options.onPremPatterns, options.onPremNodes)
   let compiled = clone(prompt)
   const specs = []
   const claimed = new Set()
@@ -447,7 +557,7 @@ export function compilePartitions(prompt, partitions, options = {}) {
       if (claimed.has(nodeId)) throw new Error(`Node ${nodeId} belongs to overlapping Cloud Offload boxes`)
       claimed.add(nodeId)
     }
-    const result = compilePartition(compiled, partition, options)
+    const result = compilePartition(compiled, partition, { ...options, dagTaint })
     compiled = result.prompt
     specs.push(result.remoteSpec)
   }

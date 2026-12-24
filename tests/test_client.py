@@ -1027,6 +1027,7 @@ def test_partition_gateway_captures_all_dynamic_execution_values(monkeypatch):
     def run(partition, inputs, **kwargs):
         captured.update(inputs=inputs, partition=partition, provider=kwargs['provider'])
         return {'values': {}}
+    monkeypatch.setattr(nodes.client, 'get_config', lambda: {'cloud': {'on_prem_assets': []}})
     monkeypatch.setattr(nodes.client, 'run_comfyui_partition', run)
     cases = [{'rig_id': 'a'}, {'rig_id': 'b'}, [1, 2]]
     asyncio.run(nodes.CloudPartitionGateway.execute(
@@ -1034,3 +1035,299 @@ def test_partition_gateway_captures_all_dynamic_execution_values(monkeypatch):
     assert captured['provider'] == 'auto'
     assert protocol.unpack_execution_values(captured['inputs']['input_0']) == cases
     assert nodes.CloudPartitionGateway.define_schema().is_input_list
+
+
+# === Phase 1: Python taint_guard, X-Cloud-Offload-Residency, local CAS, fleet ===
+
+def test_taint_guard_blocks_raw_prompt_bypass_with_zero_uploads(monkeypatch):
+    import asyncio
+    import partition_nodes as nodes
+
+    uploads = []
+    preflights = []
+    submits = []
+    monkeypatch.setattr(nodes.client, 'upload_partition_artifact', lambda *a, **kw: uploads.append(a))
+    monkeypatch.setattr(nodes.client, 'preflight_partition', lambda *a, **kw: preflights.append(a))
+    monkeypatch.setattr(nodes.client, 'submit_partition', lambda *a, **kw: submits.append(a))
+    monkeypatch.setattr(
+        nodes.client,
+        'get_config',
+        lambda: {'cloud': {'on_prem_assets': ['nda_*.safetensors']}},
+    )
+
+    raw_partition = {
+        'schema': 'comfy.partition.job.v1',
+        'partition_id': 'raw-bypass',
+        'residency': 'cloud',
+        'workflow': {
+            '1': {
+                'class_type': 'CheckpointLoaderSimple',
+                'inputs': {'ckpt_name': 'nda_client_model.safetensors'},
+            }
+        },
+        'outputs': [],
+    }
+    for cloud_provider in ('runpod', 'vast', 'vast.ai'):
+        with pytest.raises(CloudOffloadError, match='Refusing to send on-prem partition'):
+            asyncio.run(
+                nodes.CloudPartitionGateway.execute(
+                    [json.dumps(raw_partition)],
+                    [cloud_provider],
+                    [60],
+                )
+            )
+
+    # Incoming PartitionResult taint metadata also blocks cloud providers.
+    clean_partition = {
+        'schema': 'comfy.partition.job.v1',
+        'partition_id': 'box-2',
+        'workflow': {},
+        'outputs': [],
+    }
+    tainted_upstream = [{'residency': 'on-prem', 'tainted': True, 'values': {}}]
+    with pytest.raises(CloudOffloadError, match='incoming PartitionResult'):
+        asyncio.run(
+            nodes.CloudPartitionGateway.execute(
+                [json.dumps(clean_partition)],
+                ['runpod'],
+                [60],
+                input_0=tainted_upstream,
+            )
+        )
+
+    assert uploads == []
+    assert preflights == []
+    assert submits == []
+
+
+def test_taint_guard_fails_closed_when_config_unavailable(monkeypatch):
+    import asyncio
+    import partition_nodes as nodes
+
+    monkeypatch.setattr(
+        nodes.client,
+        'get_config',
+        lambda: (_ for _ in ()).throw(CloudOffloadError('coordinator down')),
+    )
+    monkeypatch.setattr(
+        nodes.client,
+        'run_comfyui_partition',
+        lambda *a, **kw: pytest.fail('must not run without verified config'),
+    )
+    with pytest.raises(CloudOffloadError, match='cannot verify on-prem residency policy'):
+        asyncio.run(
+            nodes.CloudPartitionGateway.execute(
+                ['{"schema":"comfy.partition.job.v1","workflow":{},"outputs":[]}'],
+                ['runpod'],
+                [60],
+            )
+        )
+
+
+def test_taint_guard_routes_auto_to_fleet_and_stamps_partition_result(monkeypatch):
+    import asyncio
+    import partition_nodes as nodes
+
+    captured = {}
+
+    def run(partition, inputs, **kwargs):
+        captured.update(partition=partition, provider=kwargs['provider'])
+        return {'values': {}}
+
+    monkeypatch.setattr(
+        nodes.client,
+        'get_config',
+        lambda: {'cloud': {'on_prem_assets': ['nda_*']}},
+    )
+    monkeypatch.setattr(nodes.client, 'run_comfyui_partition', run)
+
+    raw_partition = {
+        'schema': 'comfy.partition.job.v1',
+        'partition_id': 'box-1',
+        'workflow': {'1': {'class_type': 'LoraLoader', 'inputs': {'lora_name': 'nda_lora.safetensors'}}},
+        'outputs': [],
+    }
+    output = asyncio.run(
+        nodes.CloudPartitionGateway.execute([json.dumps(raw_partition)], ['auto'], [60])
+    )
+    result = output[0]
+    assert captured['provider'] == 'fleet'
+    assert captured['partition']['residency'] == 'on-prem'
+    assert result['residency'] == 'on-prem'
+    assert result['tainted'] is True
+    assert result['taint']['scope'] == 'derived'
+    assert 'fleet' in nodes.CloudPartitionGateway.define_schema().inputs[1].options['options']
+
+
+def test_upload_partition_artifact_sends_residency_header(tmp_path, monkeypatch):
+    import requests as requests_mod
+
+    bundle = tmp_path / 'input.part'
+    bundle.write_bytes(b'payload')
+    seen_headers = []
+
+    class _FakeUploadResp:
+        ok = True
+
+        def json(self):
+            return {'artifact_id': 'a' * 64}
+
+    def fake_post(url, headers=None, data=None, files=None, timeout=None):
+        seen_headers.append(dict(headers or {}))
+        return _FakeUploadResp()
+
+    monkeypatch.setattr(requests_mod, 'post', fake_post)
+    c = CloudOffloadClient(base_url='http://127.0.0.1:11501')
+
+    c.upload_partition_artifact(bundle, residency='on-prem')
+    c.upload_partition_artifact(bundle, residency='cloud')
+    c.upload_partition_artifact(bundle)
+
+    assert [h['X-Cloud-Offload-Residency'] for h in seen_headers] == [
+        'on-prem',
+        'cloud',
+        'cloud',
+    ]
+
+
+def test_on_prem_partition_registers_local_cas_instead_of_uploading_weights(tmp_path, monkeypatch):
+    import hashlib
+    import sys
+    from types import SimpleNamespace
+
+    ckpt = tmp_path / 'checkpoints' / 'huge.safetensors'
+    ckpt.parent.mkdir()
+    ckpt.write_bytes(b'6-20GiB-checkpoint-placeholder')
+    digest = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+    asset = {
+        'category': 'checkpoints',
+        'filename': 'huge.safetensors',
+        'sha256': digest,
+        'size': ckpt.stat().st_size,
+        'format': 'safetensors',
+    }
+    monkeypatch.setitem(
+        sys.modules,
+        'folder_paths',
+        SimpleNamespace(get_full_path=lambda cat, name: str(ckpt)),
+    )
+
+    c = CloudOffloadClient(base_url='http://127.0.0.1:11501')
+    cas_calls = []
+    uploaded_paths = []
+    uploaded_residencies = []
+
+    def fake_json(method, path, payload=None, **kwargs):
+        if path == '/api/fleet/cas/register-local':
+            cas_calls.append(payload)
+            return {'registered': True, 'sha256': payload['sha256']}
+        raise AssertionError(f'Unexpected _json call: {method} {path}')
+
+    monkeypatch.setattr(c, '_json', fake_json)
+    monkeypatch.setattr(
+        c,
+        'upload_partition_artifact',
+        lambda path, residency='cloud': (
+            uploaded_paths.append(Path(path).name)
+            or uploaded_residencies.append(residency)
+            or {'artifact_id': 'b' * 64}
+        ),
+    )
+    monkeypatch.setattr(c, 'preflight_partition', lambda payload: preflight_report())
+    monkeypatch.setattr(c, 'submit_partition', lambda payload: {'job_id': 'job-fleet-1'})
+    monkeypatch.setattr(c, 'job_status', lambda job_id: {'status': 'completed', 'result': {'output_artifacts': {}}})
+    monkeypatch.setattr(c, 'job_events', lambda *a, **kw: {'events': []})
+
+    c.run_comfyui_partition(
+        {
+            'schema': 'comfy.partition.job.v1',
+            'partition_id': 'p-fleet',
+            'residency': 'on-prem',
+            'assets': [asset],
+            'workflow': {},
+            'outputs': [],
+        },
+        {'input_0000': 42},
+        provider='fleet',
+    )
+
+    assert len(cas_calls) == 1
+    assert cas_calls[0]['sha256'] == digest
+    assert cas_calls[0]['local_path'] == str(ckpt.resolve())
+    assert cas_calls[0]['size'] == ckpt.stat().st_size
+    assert isinstance(cas_calls[0]['mtime_ns'], int)
+    # Boundary input bundle is uploaded with on-prem residency, NOT the checkpoint file.
+    assert uploaded_paths == ['input_0000.part']
+    assert uploaded_residencies == ['on-prem']
+
+
+def test_register_local_cas_falls_back_cleanly_on_404(tmp_path, monkeypatch):
+    import hashlib
+    import sys
+    from types import SimpleNamespace
+
+    ckpt = tmp_path / 'checkpoints' / 'model.safetensors'
+    ckpt.parent.mkdir()
+    ckpt.write_bytes(b'model-data')
+    digest = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+    asset = {'category': 'checkpoints', 'filename': 'model.safetensors', 'sha256': digest}
+    monkeypatch.setitem(
+        sys.modules,
+        'folder_paths',
+        SimpleNamespace(get_full_path=lambda cat, name: str(ckpt)),
+    )
+
+    c = CloudOffloadClient(base_url='http://127.0.0.1:11501')
+
+    def fake_json(method, path, payload=None, **kwargs):
+        raise CloudOffloadError('Not Found', status=404)
+
+    monkeypatch.setattr(c, '_json', fake_json)
+    assert (
+        c.register_local_cas_asset(
+            sha256=digest,
+            local_path=str(ckpt),
+            size=ckpt.stat().st_size,
+            mtime_ns=ckpt.stat().st_mtime_ns,
+        )
+        is None
+    )
+
+    uploads = []
+    monkeypatch.setattr(c, 'partition_artifact_exists', lambda artifact_id: False)
+    monkeypatch.setattr(
+        c,
+        'upload_partition_artifact',
+        lambda path, residency='cloud': uploads.append((Path(path), residency)) or {'artifact_id': digest},
+    )
+    preflight_calls = []
+
+    def preflight(payload):
+        preflight_calls.append(payload)
+        if len(preflight_calls) == 1:
+            return {'status': 'blocked', 'blockers': [{'code': 'unresolved_assets', 'details': {'assets': [asset]}}]}
+        return preflight_report()
+
+    monkeypatch.setattr(c, 'preflight_partition', preflight)
+    monkeypatch.setattr(c, 'submit_partition', lambda payload: {'job_id': 'job-1'})
+    monkeypatch.setattr(c, 'job_status', lambda job_id: {'status': 'completed', 'result': {'output_artifacts': {}}})
+    monkeypatch.setattr(c, 'job_events', lambda *a, **kw: {'events': []})
+
+    c.run_comfyui_partition(
+        {'schema': 'comfy.partition.job.v1', 'partition_id': 'p', 'residency': 'on-prem', 'assets': [asset]},
+        {},
+        provider='fleet',
+    )
+    assert uploads == [(ckpt, 'on-prem')]
+
+
+def test_fleet_nodes_client_calls_coordinator_route(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        client_module.CloudOffloadClient,
+        '_json',
+        lambda self, method, path, **kwargs: calls.append((method, path)) or {'nodes': [{'node_id': 'nucbox-strixhalo'}]},
+    )
+    instance = CloudOffloadClient('http://coordinator.invalid')
+    assert instance.fleet_nodes() == {'nodes': [{'node_id': 'nucbox-strixhalo'}]}
+    assert calls == [('GET', '/api/fleet/nodes')]

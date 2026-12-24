@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -36,7 +37,7 @@ PARTITION_MEDIA_TYPE = "application/vnd.comfy.partition+zip"
 # Fallback only. The selectable list is discovered from the coordinator's
 # /api/providers route so that plugin-registered connectors appear without a
 # node-pack release; this is used when the coordinator is unreachable.
-FALLBACK_PROVIDERS = ["auto", "runpod", "vast.ai"]
+FALLBACK_PROVIDERS = ["auto", "fleet", "runpod", "vast.ai"]
 PROVIDER_CACHE_SECONDS = 30
 
 
@@ -342,6 +343,10 @@ class CloudOffloadClient:
     def providers(self) -> Dict[str, Any]:
         return self._json("GET", "/api/providers", timeout=15)
 
+    def fleet_nodes(self) -> Dict[str, Any]:
+        """List enrolled on-prem fleet nodes from the coordinator."""
+        return self._json("GET", "/api/fleet/nodes", timeout=10)
+
     def get_config(self) -> Dict[str, Any]:
         """Read non-secret coordinator configuration (never includes keys)."""
         return self._json("GET", "/api/config", timeout=15)
@@ -525,7 +530,81 @@ class CloudOffloadClient:
             if path is not None and bundle_sha256(path) != asset["sha256"]:
                 raise CloudOffloadError(f"Declared asset changed since compilation: {asset['filename']}")
 
-    def _upload_declared_assets(self, assets) -> None:
+    def _upload_artifact_with_residency(
+        self, path: str | Path, residency: str = "cloud"
+    ) -> Dict[str, Any]:
+        fn = self.upload_partition_artifact
+        sig = inspect.signature(fn)
+        if "residency" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        ):
+            return fn(path, residency=residency)
+        return fn(path)
+
+    def register_local_cas_asset(
+        self,
+        *,
+        sha256: str,
+        local_path: str,
+        size: int,
+        mtime_ns: int,
+    ) -> Dict[str, Any] | None:
+        """Register a local model file on Private-Plane CAS instead of uploading.
+
+        Returns ``None`` if the coordinator is older and returns HTTP 404.
+        """
+        try:
+            return self._json(
+                "POST",
+                "/api/fleet/cas/register-local",
+                payload={
+                    "sha256": str(sha256),
+                    "local_path": str(local_path),
+                    "size": int(size),
+                    "mtime_ns": int(mtime_ns),
+                },
+                timeout=30,
+            )
+        except CloudOffloadError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def _register_local_cas_assets(
+        self, assets: list[dict[str, Any]]
+    ) -> tuple[set[str], list[dict[str, Any]]]:
+        if not assets:
+            return set(), []
+        try:
+            from .asset_manifest import local_cas_entry
+        except ImportError:
+            from asset_manifest import local_cas_entry
+        self._verify_declared_assets(assets)
+        registered: set[str] = set()
+        fallback: list[dict[str, Any]] = []
+        for asset in assets:
+            entry = local_cas_entry(
+                asset["category"],
+                asset["filename"],
+                sha256=asset.get("sha256"),
+            )
+            if entry is None:
+                fallback.append(asset)
+                continue
+            response = self.register_local_cas_asset(
+                sha256=entry["sha256"],
+                local_path=entry["local_path"],
+                size=entry["size"],
+                mtime_ns=entry["mtime_ns"],
+            )
+            if response is None:
+                fallback.append(asset)
+            else:
+                registered.add(entry["sha256"])
+        return registered, fallback
+
+    def _upload_declared_assets(self, assets, *, residency: str = "cloud") -> None:
         try:
             from .asset_manifest import resolve_local_asset
         except ImportError:
@@ -536,14 +615,19 @@ class CloudOffloadClient:
             path = resolve_local_asset(asset["category"], asset["filename"])
             if path is None or self.partition_artifact_exists(digest):
                 continue
-            uploaded = self.upload_partition_artifact(path)
+            uploaded = self._upload_artifact_with_residency(path, residency)
             if uploaded.get("artifact_id") != digest:
                 raise CloudOffloadError("Declared asset upload digest mismatch")
 
-    def upload_partition_artifact(self, path: str | Path) -> Dict[str, Any]:
+    def upload_partition_artifact(
+        self, path: str | Path, *, residency: str = "cloud"
+    ) -> Dict[str, Any]:
         """Stream a bundle to the coordinator without base64 or loading it all into memory."""
         import requests
 
+        normalized_residency = str(residency or "cloud").strip().lower()
+        if normalized_residency not in {"cloud", "on-prem"}:
+            raise CloudOffloadError(f"Invalid artifact residency: {residency!r}")
         self._refresh_base_url()
         path = Path(path)
         digest = hashlib.sha256()
@@ -553,7 +637,12 @@ class CloudOffloadClient:
         with path.open("rb") as handle:
             response = requests.post(
                 self._url("/api/artifacts"),
-                headers=self._headers({"Accept": "application/json"}),
+                headers=self._headers(
+                    {
+                        "Accept": "application/json",
+                        "X-Cloud-Offload-Residency": normalized_residency,
+                    }
+                ),
                 data={"sha256": digest.hexdigest()},
                 files={"file": (path.name, handle, PARTITION_MEDIA_TYPE)},
                 timeout=max(120, self.timeout),
@@ -654,6 +743,12 @@ class CloudOffloadClient:
             or {"declared": False, "requirements": []},
         }
         provider = str(payload.get("provider") or "auto")
+        residency = (
+            "on-prem"
+            if str(capsule.get("residency") or "cloud").strip().lower() == "on-prem"
+            or provider.strip().lower() == "fleet"
+            else "cloud"
+        )
         timeout_seconds = int(payload.get("timeout_seconds") or self.timeout)
         if cancellation_event is not None and cancellation_event.is_set():
             raise CloudOffloadError("Cloud workflow was cancelled before rental")
@@ -674,7 +769,7 @@ class CloudOffloadClient:
                     ) from exc
                 path = root / name
                 path.write_bytes(content)
-                uploaded = self.upload_partition_artifact(path)
+                uploaded = self._upload_artifact_with_residency(path, residency)
                 input_artifacts[name] = uploaded["artifact_id"]
             if progress_callback is not None:
                 progress_callback({"type": "preflight_started", "overall_progress": 0})
@@ -878,15 +973,24 @@ class CloudOffloadClient:
         if cancellation_event is not None and cancellation_event.is_set():
             raise CloudOffloadError("Cloud partition was cancelled before rental")
         _throw_if_processing_interrupted()
+        is_on_prem = (
+            str(partition.get("residency") or "").strip().lower() == "on-prem"
+            or str(provider or "").strip().lower() == "fleet"
+            or str(partition.get("routing_mode") or "").strip().lower() == "on_prem_only"
+        )
+        residency = "on-prem" if is_on_prem else "cloud"
         with tempfile.TemporaryDirectory(prefix="cloud-offload-partition-") as temporary:
             root = Path(temporary)
             declared_assets = partition.get("assets") or []
             self._verify_declared_assets(declared_assets)
+            registered_cas: set[str] = set()
+            if is_on_prem and declared_assets:
+                registered_cas, _ = self._register_local_cas_assets(declared_assets)
             input_artifacts: Dict[str, str] = {}
             for boundary_key, value in boundary_values.items():
                 path = root / f"{boundary_key}.part"
                 dump_bundle(value, path)
-                uploaded = self.upload_partition_artifact(path)
+                uploaded = self._upload_artifact_with_residency(path, residency)
                 input_artifacts[boundary_key] = uploaded["artifact_id"]
             if cancellation_event is not None and cancellation_event.is_set():
                 raise CloudOffloadError("Cloud partition was cancelled before rental")
@@ -914,7 +1018,17 @@ class CloudOffloadClient:
                     if identity not in declared:
                         raise CloudOffloadError("Preflight returned an undeclared unresolved asset")
                     bootstrap.append(declared[identity])
-                self._upload_declared_assets(bootstrap)
+                if is_on_prem:
+                    remaining = [
+                        item for item in bootstrap if item.get("sha256") not in registered_cas
+                    ]
+                    if remaining:
+                        newly_registered, fallback = self._register_local_cas_assets(remaining)
+                        registered_cas.update(newly_registered)
+                        if fallback:
+                            self._upload_declared_assets(fallback, residency=residency)
+                else:
+                    self._upload_declared_assets(bootstrap, residency=residency)
                 report = self.preflight_partition({"partition": partition, "input_artifacts": input_artifacts, "provider": provider})
             while True:
                 state = str(report.get("status") or "")

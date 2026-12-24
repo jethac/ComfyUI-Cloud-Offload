@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import tempfile
 import threading
 import uuid
@@ -73,6 +74,143 @@ def _single_control(values: list[Any], name: str) -> Any:
     return values[0]
 
 
+def _glob_match(pattern: str, value: str) -> bool:
+    """Case-insensitive fnmatch-style glob matching JS globMatch (* and ? only)."""
+    escaped = re.escape(str(pattern)).replace(r"\*", ".*").replace(r"\?", ".")
+    return re.fullmatch(escaped, str(value), flags=re.IGNORECASE | re.DOTALL) is not None
+
+
+def _normalize_on_prem_patterns(entries: Any) -> list[dict[str, str]]:
+    normalized: list[dict[str, str]] = []
+    for entry in entries or []:
+        if isinstance(entry, str):
+            pattern = entry.strip()
+            if pattern:
+                normalized.append({"pattern": pattern, "scope": "derived"})
+        elif isinstance(entry, dict):
+            pattern = str(entry.get("pattern") or "").strip()
+            if pattern:
+                scope = "weights" if entry.get("scope") == "weights" else "derived"
+                normalized.append({"pattern": pattern, "scope": scope})
+    return normalized
+
+
+def _extract_boundary_taint(boundary_values: dict[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    for key, raw_value in (boundary_values or {}).items():
+        items = raw_value if isinstance(raw_value, (list, tuple)) else [raw_value]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            taint = item.get("taint")
+            residency = str(item.get("residency") or "").strip().lower()
+            taint_scope = str(item.get("taint_scope") or "").strip().lower()
+            if item.get("tainted") is True:
+                if isinstance(taint, dict) and str(taint.get("scope") or "").lower() == "weights":
+                    continue
+                reasons.append(f"incoming PartitionResult on {key} is tainted")
+                continue
+            if isinstance(taint, dict):
+                if (
+                    str(taint.get("residency") or "").strip().lower() == "on-prem"
+                    and str(taint.get("scope") or "").strip().lower() != "weights"
+                ):
+                    reasons.append(f"incoming PartitionResult on {key} carries on-prem derived taint")
+                    continue
+            if residency == "on-prem" and taint_scope != "weights":
+                reasons.append(f"incoming PartitionResult on {key} has residency='on-prem'")
+    return reasons
+
+
+def taint_guard(
+    partition: dict[str, Any],
+    provider: str,
+    boundary_values: dict[str, Any] | None = None,
+    *,
+    on_prem_assets: Any = (),
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """Fail-closed Python residency guard run before any upload/preflight/submit.
+
+    Closes raw ``POST /prompt`` API bypasses by re-evaluating ``on_prem_assets``
+    patterns, explicit ``residency`` / ``routing_mode``, and incoming
+    ``PartitionResult`` taint metadata locally before any network upload occurs.
+    """
+    patterns = _normalize_on_prem_patterns(on_prem_assets)
+    reasons: list[str] = []
+    has_derived_taint = False
+
+    explicit_residency = str(partition.get("residency") or "").strip().lower()
+    routing_mode = str(partition.get("routing_mode") or "").strip().lower()
+    if explicit_residency == "on-prem":
+        reasons.append("partition explicitly declares residency='on-prem'")
+        has_derived_taint = True
+    if routing_mode == "on_prem_only":
+        reasons.append("partition declares routing_mode='on_prem_only'")
+    if partition.get("tainted"):
+        reasons.append("partition is marked tainted")
+        has_derived_taint = True
+
+    boundary_reasons = _extract_boundary_taint(boundary_values or {})
+    if boundary_reasons:
+        reasons.extend(boundary_reasons)
+        has_derived_taint = True
+
+    workflow = partition.get("workflow") or {}
+    if isinstance(workflow, dict) and patterns:
+        for node_id, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            for input_name, value in (node.get("inputs") or {}).items():
+                if not isinstance(value, str):
+                    continue
+                hit = next((entry for entry in patterns if _glob_match(entry["pattern"], value)), None)
+                if hit is not None:
+                    reasons.append(
+                        f"workflow node {node_id}.{input_name} references on-prem asset {value!r}"
+                    )
+                    if hit["scope"] != "weights":
+                        has_derived_taint = True
+
+    for asset in partition.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        filename = str(asset.get("filename") or "")
+        if not filename:
+            continue
+        hit = next((entry for entry in patterns if _glob_match(entry["pattern"], filename)), None)
+        if hit is not None:
+            reasons.append(f"declared asset {filename!r} matches on-prem policy")
+            if hit["scope"] != "weights":
+                has_derived_taint = True
+
+    is_tainted = bool(reasons)
+    raw_provider = str(provider or "auto").strip() or "auto"
+    normalized_provider = raw_provider.lower()
+    if is_tainted and normalized_provider not in {"auto", "fleet"}:
+        detail = "; ".join(dict.fromkeys(reasons))
+        raise CloudOffloadError(
+            f"Refusing to send on-prem partition to cloud provider {raw_provider!r}: {detail}. "
+            "Switch to On-Prem Fleet ('fleet') or 'auto'."
+        )
+
+    updated_partition = dict(partition)
+    effective_provider = raw_provider
+    if is_tainted:
+        updated_partition["residency"] = "on-prem"
+        if normalized_provider == "auto":
+            effective_provider = "fleet"
+
+    return (
+        updated_partition,
+        effective_provider,
+        {
+            "tainted": is_tainted,
+            "derived": has_derived_taint,
+            "reasons": list(dict.fromkeys(reasons)),
+        },
+    )
+
+
 class CloudPartitionGateway(io.ComfyNode):
     """Invisible local proxy that pauses execution while a cloud subgraph runs."""
 
@@ -85,7 +223,7 @@ class CloudPartitionGateway(io.ComfyNode):
             description="Compiler-generated asynchronous Cloud Offload gateway.",
             inputs=[
                 io.String.Input("partition_json", multiline=True),
-                io.Combo.Input("provider", options=["auto", "runpod", "vast.ai"], default="auto"),
+                io.Combo.Input("provider", options=["auto", "fleet", "runpod", "vast.ai"], default="auto"),
                 io.Int.Input("timeout_seconds", default=3600, min=1, max=86400),
             ],
             outputs=[PartitionResult.Output(display_name="partition result")],
@@ -113,6 +251,26 @@ class CloudPartitionGateway(io.ComfyNode):
             raise CloudOffloadError(f"Compiled partition JSON is invalid: {exc}") from exc
         if partition.get("schema") != "comfy.partition.job.v1":
             raise CloudOffloadError("Unsupported compiled partition schema")
+
+        try:
+            config_payload = await asyncio.to_thread(client.get_config)
+        except Exception as exc:
+            raise CloudOffloadError(
+                f"Cloud Offload cannot verify on-prem residency policy from coordinator: {exc}"
+            ) from exc
+        if not isinstance(config_payload, dict):
+            raise CloudOffloadError("Invalid coordinator config response for on-prem residency check")
+        cloud_cfg = config_payload.get("cloud") if isinstance(config_payload.get("cloud"), dict) else config_payload
+        on_prem_assets = cloud_cfg.get("on_prem_assets")
+        if on_prem_assets is not None and not isinstance(on_prem_assets, list):
+            raise CloudOffloadError("Invalid on_prem_assets policy in coordinator config")
+
+        partition, effective_provider, taint_info = taint_guard(
+            partition,
+            provider,
+            boundary_values,
+            on_prem_assets=on_prem_assets or [],
+        )
         inputs = {key: pack_execution_values(value) for key, value in boundary_values.items() if key.startswith("input_")}
 
         try:
@@ -174,7 +332,7 @@ class CloudPartitionGateway(io.ComfyNode):
                 client.run_comfyui_partition,
                 partition,
                 inputs,
-                provider=provider,
+                provider=effective_provider,
                 timeout_seconds=int(timeout_seconds),
                 progress_callback=report,
                 cancellation_event=cancellation_event,
@@ -206,6 +364,18 @@ class CloudPartitionGateway(io.ComfyNode):
                 "job_id": result.get("job_id"),
             }
         )
+        if taint_info["tainted"]:
+            result = dict(result)
+            result.setdefault("residency", "on-prem")
+            result.setdefault("tainted", True)
+            result.setdefault(
+                "taint",
+                {
+                    "residency": "on-prem",
+                    "scope": "derived" if taint_info["derived"] else "weights",
+                    "reasons": taint_info["reasons"],
+                },
+            )
         ui = restore_partition_files(result) if result.get("files") else {}
         return io.NodeOutput(result, ui=ui)
 

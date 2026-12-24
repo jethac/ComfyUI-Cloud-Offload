@@ -13,6 +13,18 @@ class ConfirmationError(RuntimeError):
     """A confirmation request was invalid, cancelled, or not answered."""
 
 
+def _is_processing_interrupted() -> bool:
+    """Poll ComfyUI's cancel flag when running inside ComfyUI."""
+    try:
+        import comfy.model_management
+    except ImportError:
+        return False
+    checker = getattr(comfy.model_management, "processing_interrupted", None)
+    if not callable(checker):
+        return False
+    return bool(checker())
+
+
 @dataclass
 class _PendingConfirmation:
     report: dict[str, Any]
@@ -62,11 +74,21 @@ class ConfirmationBroker:
                     pending = self._pending.get(key)
                 if pending is None:
                     raise ConfirmationError("Rental confirmation is no longer active")
+                if pending.event.is_set():
+                    if pending.decision is None:
+                        raise ConfirmationError("Rental confirmation returned no decision")
+                    return pending.decision
+                if cancellation_event is not None and cancellation_event.is_set():
+                    raise ConfirmationError("Cloud partition was cancelled before rental")
+                if _is_processing_interrupted():
+                    raise ConfirmationError("Cloud partition was cancelled before rental")
                 if pending.event.wait(0.1):
                     if pending.decision is None:
                         raise ConfirmationError("Rental confirmation returned no decision")
                     return pending.decision
                 if cancellation_event is not None and cancellation_event.is_set():
+                    raise ConfirmationError("Cloud partition was cancelled before rental")
+                if _is_processing_interrupted():
                     raise ConfirmationError("Cloud partition was cancelled before rental")
                 if time.monotonic() >= deadline:
                     raise ConfirmationError("Rental confirmation timed out before launch")

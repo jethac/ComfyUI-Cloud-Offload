@@ -135,6 +135,22 @@ def _register_routes() -> None:
             )
         return web.json_response(payload)
 
+    @PromptServer.instance.routes.get("/cloud_offload/fleet/nodes")
+    async def cloud_offload_fleet_nodes(request):
+        """Proxy GET /api/fleet/nodes, degrading gracefully on older coordinators."""
+        import asyncio
+
+        try:
+            payload = await asyncio.to_thread(client.fleet_nodes)
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                return web.json_response({"nodes": [], "available": False})
+            return web.json_response(
+                {"nodes": [], "available": False, "error": str(exc)},
+                status=502,
+            )
+        return web.json_response(payload)
+
     @PromptServer.instance.routes.post("/cloud_offload/jobs/{job_id}/cancel")
     async def cloud_offload_cancel_job(request):
         """Cancel one job without returning its private coordinator job row."""

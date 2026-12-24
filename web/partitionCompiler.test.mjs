@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import {
+  analyzeDagTaint,
+  collectModelSources,
   compilePartition,
   compilePartitions,
   expandPartitionMembers,
@@ -482,7 +484,7 @@ test("the error for a node mark names the node and does not claim a policy tag",
         error.message,
         'Partition uses "licensed_base.safetensors", which is marked on-prem only on ' +
         'node 1 "Client Base Model". Choose an on-prem backend for this partition, ' +
-        "or clear the mark.",
+        'or clear the mark. On-prem data cannot be sent to cloud provider "runpod" — switch to On-Prem Fleet or auto.',
       )
       return true
     },
@@ -520,4 +522,159 @@ test("a marked node with no string input is named by its title, then its class",
     source: "node",
   })
   assert.equal(roots.get("2").asset, "VAEDecode")
+})
+
+// === Phase 1: Whole-DAG taint, On-Prem Fleet routing, and model_sources scoping ===
+
+test("blocks Box 1 (on-prem, derived) -> local node -> Box 2 (cloud) taint laundering", () => {
+  const prompt = {
+    "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "nda_secret.safetensors" } },
+    "2": { class_type: "KSampler", inputs: { model: ["1", 0] } },
+    "3": { class_type: "VAEDecode", inputs: { samples: ["2", 0] } },
+    "4": { class_type: "ImageUpscaleWithModel", inputs: { image: ["3", 0] } },
+    "5": { class_type: "SaveImage", inputs: { images: ["4", 0] } },
+  }
+  const box1 = {
+    partition_id: "box-1",
+    provider: "auto",
+    members: ["1", "2"],
+    type_map: {
+      "1": { inputs: {}, outputs: ["MODEL"] },
+      "2": { inputs: { model: "MODEL" }, outputs: ["LATENT"] },
+    },
+  }
+  const box2Cloud = {
+    partition_id: "box-2",
+    provider: "runpod",
+    members: ["4"],
+    type_map: { "4": { inputs: { image: "IMAGE" }, outputs: ["IMAGE"] } },
+  }
+
+  assert.throws(
+    () => compilePartitions(prompt, [box1, box2Cloud], { onPremPatterns: ["nda_*"] }),
+    /nda_secret\.safetensors.*introduced by node 1.*On-Prem Fleet or auto/i,
+  )
+  // Also fails regardless of partition compilation order.
+  assert.throws(
+    () => compilePartitions(prompt, [box2Cloud, box1], { onPremPatterns: ["nda_*"] }),
+    /nda_secret\.safetensors.*introduced by node 1/i,
+  )
+
+  // When Box 2 uses "auto", both boxes route cleanly to On-Prem Fleet.
+  const box2Auto = { ...box2Cloud, provider: "auto" }
+  const compiled = compilePartitions(prompt, [box1, box2Auto], { onPremPatterns: ["nda_*"] })
+  assert.equal(compiled.specs[0].residency, "on-prem")
+  assert.equal(compiled.specs[1].residency, "on-prem")
+  assert.equal(compiled.prompt["__comfy_box-1_gateway"].inputs.provider, "fleet")
+  assert.equal(compiled.prompt["__comfy_box-2_gateway"].inputs.provider, "fleet")
+})
+
+test("routes tainted auto/fleet/on_prem_only boxes to fleet with residency on-prem", () => {
+  const { prompt, partition } = fixture()
+  prompt["1"].inputs.image = "nda_plate.png"
+
+  for (const overrides of [
+    { provider: "auto" },
+    { provider: "fleet" },
+    { provider: "auto", routing_mode: "on_prem_only" },
+  ]) {
+    const compiled = compilePartitions(
+      prompt,
+      [{ ...partition, ...overrides }],
+      { onPremPatterns: ["nda_*"] },
+    )
+    assert.equal(compiled.specs[0].residency, "on-prem")
+    assert.equal(compiled.prompt["__comfy_partition-one_gateway"].inputs.provider, "fleet")
+  }
+
+  // Explicit node taint mark also routes auto -> fleet cleanly.
+  const cleanPrompt = fixture().prompt
+  const nodeMarked = compilePartitions(
+    cleanPrompt,
+    [{ ...partition, provider: "auto" }],
+    { onPremNodes: { "1": "derived" } },
+  )
+  assert.equal(nodeMarked.specs[0].residency, "on-prem")
+  assert.equal(nodeMarked.prompt["__comfy_partition-one_gateway"].inputs.provider, "fleet")
+
+  // Untainted routing_mode: "on_prem_only" still enforces on-prem residency.
+  const explicitOnly = compilePartitions(
+    cleanPrompt,
+    [{ ...partition, provider: "auto", routing_mode: "on_prem_only" }],
+  )
+  assert.equal(explicitOnly.specs[0].residency, "on-prem")
+  assert.equal(explicitOnly.prompt["__comfy_partition-one_gateway"].inputs.provider, "fleet")
+
+  // Explicit cloud providers fail closed for both taint and on_prem_only.
+  for (const cloudProvider of ["runpod", "vast", "vast.ai"]) {
+    assert.throws(
+      () =>
+        compilePartitions(
+          prompt,
+          [{ ...partition, provider: cloudProvider }],
+          { onPremPatterns: ["nda_*"] },
+        ),
+      /On-Prem Fleet or auto/i,
+    )
+    assert.throws(
+      () =>
+        compilePartitions(
+          cleanPrompt,
+          [{ ...partition, provider: cloudProvider, routing_mode: "on_prem_only" }],
+        ),
+      /on_prem_only.*On-Prem Fleet or auto/i,
+    )
+  }
+})
+
+test("collectModelSources scopes strictly to partition members", () => {
+  const workflow = {
+    nodes: [
+      {
+        id: 2,
+        properties: {
+          models: [{ name: "box_lora.safetensors", url: "https://huggingface.co/a/b/resolve/main/box_lora.safetensors", directory: "loras" }],
+        },
+      },
+      {
+        id: 99,
+        properties: {
+          models: [{ name: "unrelated_nda.safetensors", url: "https://huggingface.co/a/b/resolve/main/unrelated_nda.safetensors", directory: "checkpoints" }],
+        },
+      },
+      {
+        id: 70,
+        type: "sub-1",
+        properties: {},
+      },
+    ],
+    definitions: {
+      subgraphs: [
+        {
+          id: "sub-1",
+          nodes: [
+            {
+              id: 13,
+              properties: {
+                models: [{ name: "inner.safetensors", url: "https://huggingface.co/a/b/resolve/main/inner.safetensors", directory: "vae" }],
+              },
+            },
+            {
+              id: 14,
+              properties: {
+                models: [{ name: "other_inner.safetensors", url: "https://huggingface.co/a/b/resolve/main/other_inner.safetensors", directory: "vae" }],
+              },
+            },
+          ],
+        },
+      ],
+    },
+  }
+
+  const sources = collectModelSources(workflow, { members: ["2", "70:13"] })
+  assert.deepEqual(
+    sources.map((item) => item.name),
+    ["box_lora.safetensors", "inner.safetensors"],
+  )
+  assert.deepEqual(collectModelSources(workflow, { members: [] }), [])
 })

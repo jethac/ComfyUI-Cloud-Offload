@@ -1,7 +1,13 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { parseOnPremEntries, serializeOnPremEntries } from "./onPremPolicy.js"
+import {
+  fetchOnPremPatternsWith,
+  fetchPartitionRequirementsWith,
+  parseOnPremConfigPayload,
+  parseOnPremEntries,
+  serializeOnPremEntries,
+} from "./onPremPolicy.js"
 
 test("bare globs parse as strict entries", () => {
   assert.deepEqual(parseOnPremEntries(["hero_*.safetensors", "  ", "nda_*"]), [
@@ -63,4 +69,77 @@ test("a second round trip is still stable", () => {
   const once = serializeOnPremEntries(parseOnPremEntries(stored))
 
   assert.deepEqual(serializeOnPremEntries(parseOnPremEntries(once)), once)
+})
+
+test("fetchOnPremPatternsWith fails closed on config outage or non-2xx", async () => {
+  await assert.rejects(
+    () => fetchOnPremPatternsWith(async () => ({ ok: false, status: 502 })),
+    /cannot verify on-prem residency policy.*502/i,
+  )
+  await assert.rejects(
+    () => fetchOnPremPatternsWith(async () => { throw new Error("ECONNREFUSED") }),
+    /cannot verify on-prem residency policy.*ECONNREFUSED/i,
+  )
+  assert.throws(
+    () => parseOnPremConfigPayload({ cloud: { on_prem_assets: "not-a-list" } }),
+    /invalid on_prem_assets/i,
+  )
+})
+
+test("fetchOnPremPatternsWith preserves scoped entries without stringifying objects", async () => {
+  const patterns = await fetchOnPremPatternsWith(async () => ({
+    ok: true,
+    async json() {
+      return {
+        cloud: {
+          on_prem_assets: [
+            "nda_*.safetensors",
+            { pattern: "licensed_*.safetensors", scope: "weights" },
+          ],
+        },
+      }
+    },
+  }))
+  assert.deepEqual(patterns, [
+    "nda_*.safetensors",
+    { pattern: "licensed_*.safetensors", scope: "weights" },
+  ])
+})
+
+test("fetchPartitionRequirementsWith fails closed on assets outage and scopes model_sources", async () => {
+  const prompt = {
+    "1": { class_type: "Load", inputs: {} },
+    "9": { class_type: "Unrelated", inputs: {} },
+  }
+  const workflow = {
+    nodes: [
+      { id: 1, properties: { models: [{ name: "in_box.safetensors", url: "https://x/in_box.safetensors", directory: "loras" }] } },
+      { id: 9, properties: { models: [{ name: "outside.safetensors", url: "https://x/outside.safetensors", directory: "loras" }] } },
+    ],
+  }
+  const partition = { partition_id: "p1", members: ["1"] }
+
+  await assert.rejects(
+    () => fetchPartitionRequirementsWith(async () => ({ ok: false, status: 500 }), prompt, [partition], workflow),
+    /cannot verify partition assets.*500/i,
+  )
+
+  const sentBodies = []
+  const req = await fetchPartitionRequirementsWith(
+    async (_url, init) => {
+      sentBodies.push(JSON.parse(init.body))
+      return {
+        ok: true,
+        async json() {
+          return { assets: [], unknown: [], node_packs: { packs: [], unknown: [] } }
+        },
+      }
+    },
+    prompt,
+    [partition],
+    workflow,
+  )
+  assert.equal(sentBodies[0].model_sources.length, 1)
+  assert.equal(sentBodies[0].model_sources[0].name, "in_box.safetensors")
+  assert.deepEqual(req.assetManifest.p1, { assets: [], unknown: [] })
 })
