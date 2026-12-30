@@ -8,10 +8,20 @@ on:
 
 jobs:
   python:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      # Report every interpreter separately: one unavailable or failing
+      # version must not cancel (and so hide) the others.
+      fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.12"]
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.12"]
+        include:
+          # setup-python has no CPython 3.9 build for Ubuntu 26.04 (the
+          # current ubuntu-latest), so the oldest supported interpreter
+          # (requires-python >= 3.9) is tested on the last image that has it.
+          - os: ubuntu-24.04
+            python-version: "3.9"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
